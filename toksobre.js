@@ -99,7 +99,9 @@ function dropPassedTests(lines) {
   return out;
 }
 
-const shortenBlobs = (s) => s.replace(/[A-Za-z0-9+/]{400,}={0,2}/g, (m) => `[… ${m.length} caractères encodés]`);
+// Une donnée encodée dans une adresse web fait partie du lien : elle reste entière.
+const shortenBlobs = (s) => s.replace(/[A-Za-z0-9+/]{400,}={0,2}/g, (m, i) =>
+  /https?:\/\/\S*$/.test(s.slice(Math.max(0, i - 300), i)) ? m : `[… ${m.length} caractères encodés]`);
 
 // Coupe seulement les lignes minifiées. Un long paragraphe contient beaucoup d'espaces : il reste entier.
 function shortenLines(s) {
@@ -153,25 +155,6 @@ function cleanText(text) {
 }
 
 // ---------- JSON, HTML, XML ----------
-
-// [{a:1,b:2},{a:3,b:2}…] → {"communs":{"b":2},"colonnes":["a"],"lignes":[[1],[3]]}
-function toTable(v) {
-  if (Array.isArray(v)) {
-    const keys = v.length >= 5 && v.every(isObject) ? Object.keys(v[0]) : [];
-    if (keys.length > 1 && v.every((o) => Object.keys(o).join('\0') === keys.join('\0'))) {
-      const same = keys.filter((k) => v.every((o) => JSON.stringify(o[k]) === JSON.stringify(v[0][k])));
-      const cols = keys.filter((k) => !same.includes(k));
-      return {
-        ...(same.length && { communs: Object.fromEntries(same.map((k) => [k, v[0][k]])) }),
-        colonnes: cols,
-        lignes: v.map((o) => cols.map((k) => toTable(o[k]))),
-      };
-    }
-    return v.map(toTable);
-  }
-  if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, toTable(x)]));
-  return v;
-}
 
 const isObject = (o) => Boolean(o) && typeof o === 'object' && !Array.isArray(o);
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
@@ -229,8 +212,192 @@ function compact(v) {
 
 const LEGEND = '[communs : valeurs identiques dans tous les éléments ; deduits : remplacer {champ} par sa valeur]';
 
-// Renvoie null si le texte n'est pas du JSON. En mode max, les objets deviennent des lignes de tableau.
-function cleanJson(text, max) {
+// ---- Tableau : les noms de champs sont écrits une seule fois, dans l'en-tête ----
+
+const SEP = '|';
+
+// { a: { b: 1 } } → { 'a.b': 1 }. Renvoie null si un nom de champ rendrait le résultat ambigu.
+function flatten(o, prefix = '', out = {}) {
+  for (const [k, v] of Object.entries(o)) {
+    if (!k || /[.|{}[\]\n:,"]/.test(k)) return null;
+    if (isObject(v) && Object.keys(v).length) { if (!flatten(v, `${prefix}${k}.`, out)) return null; }
+    else out[prefix + k] = v;
+  }
+  return out;
+}
+
+const has = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+
+function layout(items) {
+  const rows = items.map((o) => flatten(o));
+  if (rows.some((r) => !r)) return null;
+  const names = [...new Set(rows.flatMap((r) => Object.keys(r)))];
+  const common = {}, derived = {}, subs = {};
+  let columns = [];
+  for (const c of names) {
+    if (rows.length > 1 && rows.every((r) => has(r, c) && same(r[c], rows[0][c]))) common[c] = rows[0][c];
+    else columns.push(c);
+  }
+  const scalar = (v) => typeof v === 'number' || (typeof v === 'string' && v !== '');
+  for (const c of [...columns]) {
+    if (!rows.every((r) => typeof r[c] === 'string' && r[c].length > 11)) continue;
+    const base = columns.find((j) => {
+      if (j === c || !rows.every((r) => scalar(r[j]))) return false;
+      const model = templateOf(rows[0][c], rows[0][j], j);
+      return model && rows.every((r) => templateOf(r[c], r[j], j) === model);
+    });
+    if (!base || has(derived, base)) continue;
+    derived[c] = templateOf(rows[0][c], rows[0][base], base);
+    columns = columns.filter((x) => x !== c);
+  }
+  // Début d'adresse ou de chemin commun à toute la colonne.
+  const prefixes = {};
+  for (const c of columns) {
+    const values = rows.filter((r) => has(r, c)).map((r) => r[c]);
+    if (values.length < 3 || !values.every((v) => typeof v === 'string' && v.length > 15)) continue;
+    let p = values[0];
+    for (const v of values) while (!v.startsWith(p)) p = p.slice(0, -1);
+    p = p.slice(0, p.lastIndexOf('/') + 1);
+    if (p.length < 15 || values.some((v) => v === p)) continue;
+    prefixes[c] = p;
+    rows.forEach((r) => { if (has(r, c)) r[c] = r[c].slice(p.length); });
+  }
+  // Listes d'objets dans une colonne : un seul en-tête pour toutes les lignes.
+  for (const c of columns) {
+    const lists = rows.filter((r) => has(r, c)).map((r) => r[c]);
+    const all = lists.every((l) => Array.isArray(l) && l.every((o) => isObject(o) && Object.keys(o).length)) ? lists.flat() : [];
+    const sub = all.length >= 3 && layout(all);
+    if (!sub) continue;
+    let i = 0;
+    const cells = rows.map((r) => has(r, c) ? r[c].map(() => sub.cells[i++]) : undefined);
+    subs[c] = { ...sub, cells: null };
+    rows.forEach((r, n) => { if (cells[n]) r[c] = cells[n]; });
+  }
+  return { common, derived, prefixes, subs, columns, cells: rows.map((r) => columns.map((c) => has(r, c) ? { v: r[c], sub: has(subs, c) } : null)) };
+}
+
+// Une chaîne reste sans guillemets si elle ne peut pas être prise pour autre chose.
+function plainCell(v) {
+  if (!/^[^\s"[{(]/.test(v) || /[|\n\r()]|\s$/.test(v)) return false;
+  try { JSON.parse(v); return false; } catch { return true; } // 12, true, null : guillemets gardés
+}
+
+function cell(c) {
+  if (!c) return '';
+  if (c.sub && c.v.length) return c.v.map((row) => `(${row.map(cell).join(SEP)})`).join('');
+  return typeof c.v === 'string' && plainCell(c.v) ? c.v : JSON.stringify(c.v);
+}
+
+function headerOf(l, name = '') {
+  const label = name ? `${name}[] ` : '';
+  return [
+    ...(Object.keys(l.common).length ? [`${label}communs ${JSON.stringify(l.common)}`] : []),
+    ...(Object.keys(l.derived).length ? [`${label}deduits ${JSON.stringify(l.derived)}`] : []),
+    ...(Object.keys(l.prefixes).length ? [`${label}debuts ${JSON.stringify(l.prefixes)}`] : []),
+    ...Object.entries(l.subs).flatMap(([c, sub]) => headerOf(sub, name ? `${name}[].${c}` : c)),
+    ...(name ? [`${label}colonnes ${l.columns.join(SEP)}`] : []),
+  ];
+}
+
+const TABLE_LEGEND = '[Tableau : une ligne par élément, cellules dans l\'ordre de l\'en-tête, vide = champ absent. communs : valeurs identiques partout. deduits : remplacer {colonne} par sa valeur. debuts : à remettre devant chaque valeur de la colonne. x[] : liste, un (…) par élément.]';
+
+// Remplace chaque liste d'objets par « →T1 » et ajoute le tableau T1 à la suite. Renvoie null si rien à gagner.
+function tables(value) {
+  const parts = [];
+  const visit = (v) => {
+    if (Array.isArray(v) && v.length >= 2 && v.every((o) => isObject(o) && Object.keys(o).length)) {
+      const l = layout(v);
+      const text = l && [...headerOf(l), l.columns.join(SEP), ...l.cells.map((r) => r.map(cell).join(SEP))].join('\n');
+      if (text && text.length < JSON.stringify(v).length * 0.9) {
+        parts.push(`T${parts.length + 1} · ${v.length} lignes\n${text}`);
+        return `→T${parts.length}`;
+      }
+    }
+    if (Array.isArray(v)) return v.map(visit);
+    return isObject(v) ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, visit(x)])) : v;
+  };
+  const root = visit(value);
+  if (!parts.length) return null;
+  return [TABLE_LEGEND, ...(root === '→T1' ? [] : [JSON.stringify(root)]), ...parts].join('\n');
+}
+
+// Objet seul : un sous-objet déjà écrit est remplacé par son chemin, une URL par celle qui la contient.
+function references(value) {
+  const seen = new Map();
+  // at : chemin du champ, ou null si un nom de champ rendrait ce chemin ambigu.
+  const visit = (v, at) => {
+    if (!v || typeof v !== 'object') return v;
+    const key = JSON.stringify(v);
+    if (key.length > 60) {
+      if (seen.has(key)) return `→${seen.get(key)}`;
+      if (at) seen.set(key, at);
+    }
+    if (Array.isArray(v)) return v.map((x, i) => visit(x, at === null ? null : `${at}[${i}]`));
+    const out = {}, derived = {};
+    const urls = Object.keys(v).filter((k) => typeof v[k] === 'string' && /^https?:\/\/\S{12,}$/.test(v[k]) && !/[{}]/.test(v[k]) && /^\w+$/.test(k));
+    for (const k of Object.keys(v)) {
+      const base = urls.includes(k) && urls.filter((j) => j !== k && v[k].startsWith(v[j]) && v[k] !== v[j]).sort((x, y) => v[y].length - v[x].length)[0];
+      if (base) derived[k] = `{${base}}${v[k].slice(v[base].length)}`;
+      else out[k] = visit(v[k], at === null || !/^\w+$/.test(k) ? null : at ? `${at}.${k}` : k);
+    }
+    return Object.keys(derived).length ? { ...out, deduits: derived } : out;
+  };
+  return visit(value, '');
+}
+
+// Phrases de modèle répétées dans les textes (issues, PR, tickets) : écrites une fois, puis « ~1 ».
+function phrases(value, mark = '~') {
+  const counts = new Map();
+  const strings = (v, f) => typeof v === 'string' ? f(v) : Array.isArray(v) ? v.map((x) => strings(x, f))
+    : isObject(v) ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, strings(x, f)])) : v;
+  const long = (t) => t.length >= 40;
+  const count = (unit) => { if (long(unit)) counts.set(unit, (counts.get(unit) || 0) + 1); };
+  // D'abord les paragraphes entiers, puis les lignes qui restent.
+  const legend = [];
+  const pass = (v, cut) => {
+    counts.clear();
+    strings(v, (t) => { if (t.includes('\n')) t.split(cut).forEach(count); return t; });
+    const codes = new Map();
+    for (const [unit, n] of counts) {
+      if (n < 3) continue;
+      legend.push(`${mark}${legend.length + 1} = ${JSON.stringify(unit)}`);
+      codes.set(unit, `${mark}${legend.length}`);
+    }
+    return strings(v, (t) => t.includes('\n') ? t.split(cut).map((u) => codes.get(u) || u).join(cut) : t);
+  };
+  const out = pass(pass(value, '\n\n'), '\n');
+  return { value: out, legend };
+}
+
+// Débuts d'adresses répétés : « https://site/rest/api/2/issue/1 » → « ~3/issue/1 ».
+function hosts(value, mark, first) {
+  const urls = [];
+  const each = (v, f) => typeof v === 'string' ? f(v) : Array.isArray(v) ? v.map((x) => each(x, f))
+    : isObject(v) ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, each(x, f)])) : v;
+  each(value, (t) => { if (/^https?:\/\/\S+$/.test(t)) urls.push(t); return t; });
+  const chosen = [];
+  let left = urls;
+  while (chosen.length < 9) {
+    const gain = new Map();
+    for (const u of left) for (let i = u.indexOf('/', 8); i > 0; i = u.indexOf('/', i + 1)) gain.set(u.slice(0, i), (gain.get(u.slice(0, i)) || 0) + i - 3);
+    const [best, g] = [...gain].sort((a, b) => b[1] - a[1])[0] || [];
+    if (!best || g < best.length + 40) break;
+    chosen.push(best);
+    left = left.filter((u) => !u.startsWith(best + '/'));
+  }
+  const by = [...chosen].sort((a, b) => b.length - a.length);
+  const out = each(value, (t) => {
+    const p = by.find((x) => t.startsWith(x + '/'));
+    return p ? `${mark}${first + chosen.indexOf(p)}${t.slice(p.length)}` : t;
+  });
+  return { value: out, legend: chosen.map((p, i) => `${mark}${first + i} = ${JSON.stringify(p)}`) };
+}
+
+const REF_LEGEND = '[« →a.b » : même valeur que le champ a.b ; deduits : remplacer {champ} par sa valeur]';
+const RESERVED = /"(?:communs|deduits|elements)":|"→/;
+
+// Renvoie null si le texte n'est pas du JSON. « table » : le modèle lit bien les tableaux (voir readsTables).
+function cleanJson(text, table) {
   const t = text.trim();
   if (!/^[[{]/.test(t)) return null;
   try {
@@ -238,18 +405,97 @@ function cleanJson(text, max) {
     // Retire seulement les espaces hors des chaînes.
     const min = t.replace(/("(?:\\.|[^"\\])*")|\s+/g, (m, str) => str || '');
     // Regroupement seulement si l'aller-retour est exact (grands nombres, clés en double…).
-    if (JSON.stringify(value) !== min || /"(?:communs|deduits|elements|colonnes|lignes)":/.test(min)) return shortenBlobs(min);
-    const forms = [compact(value), ...(max ? [toTable(value)] : [])].map((v) => JSON.stringify(v));
-    const out = forms.sort((a, b) => a.length - b.length)[0];
-    const legend = /"communs":|"deduits":/.test(out) ? `\n${LEGEND}` : '';
-    return shortenBlobs(out.length + legend.length < min.length ? out + legend : min);
+    if (JSON.stringify(value) !== min || RESERVED.test(min)) return shortenBlobs(min);
+    const mark = ['~', '§', '¤', '¬'].find((c) => !min.includes(c));
+    const p = mark ? phrases(value, mark) : { value, legend: [] };
+    const note = (lines) => lines.length ? `[Textes répétés, à remettre à la place de leur code]\n${lines.join('\n')}\n` : '';
+    const intro = note(p.legend);
+    const h = mark ? hosts(p.value, mark, p.legend.length + 1) : { value: p.value, legend: [] };
+    const legend = (v, text) => { const o = JSON.stringify(v); return RESERVED.test(o) ? `${o}\n${text}` : o; };
+    const forms = [min, intro + legend(compact(p.value), LEGEND), intro + legend(references(p.value), REF_LEGEND), note([...p.legend, ...h.legend]) + legend(references(h.value), REF_LEGEND), ...(table ? [intro + (tables(p.value) || JSON.stringify(p.value))] : [])];
+    return shortenBlobs(forms.sort((a, b) => a.length - b.length)[0]);
   } catch { return null; }
 }
 
+// Un test publié par terse-mcp trouve la lecture de tableaux sans erreur avec Opus et presque avec Sonnet,
+// moins bonne avec Haiku. Modèle plus petit ou inconnu : les noms de champs restent dans chaque élément.
+const readsTables = (model) => /opus|sonnet|fable|mythos/i.test(model || '');
+
+// ---------- Pages web vues par un navigateur MCP ----------
+
+// Playwright : « - link "Aide" [ref=e12] [cursor=pointer]: » + « - /url: aide » → « link "Aide" #e12 →aide »
+const PLAIN = /^(?:generic|paragraph|code|heading|term|definition|strong|emphasis|deletion|insertion|time|superscript|subscript|listitem|cell|row|rowheader|columnheader|rowgroup|blockquote|caption|separator|img|text)\b/;
+
+function cleanPlaywright(text) {
+  const m = text.match(/^([\s\S]*?```yaml\n)([\s\S]*?)(\n```[\s\S]*)$/) || (/^\s*- \w+.*\[ref=\w+\]/m.test(text) && [text, '', text, '']);
+  if (!m || (m[2].match(/\[ref=\w+\]/g) || []).length < 20) return null;
+  const root = { depth: -1, kids: [] };
+  const stack = [root];
+  for (const line of m[2].split('\n')) {
+    const p = line.match(/^( *)- (.*)$/);
+    if (!p) return null; // Format inattendu : la page passe telle quelle.
+    const node = { depth: p[1].length, text: p[2].replace(/:$/, ''), kids: [] };
+    while (stack[stack.length - 1].depth >= node.depth) stack.pop();
+    stack[stack.length - 1].kids.push(node);
+    stack.push(node);
+  }
+  const letters = (t) => t.replace(/[^\p{L}\p{N}]/gu, '');
+  const spoken = (n) => n.kids.filter((k) => !k.text.startsWith('/url: ')).map((k) => spoken(k) || (k.text.match(/"(?:\\.|[^"\\])*"|: .*$/) || [''])[0]).join('');
+  const out = [];
+  const print = (n, level) => {
+    const url = n.kids.find((k) => k.text.startsWith('/url: '));
+    const own = (n.text.match(/^\w+ ("(?:\\.|[^"\\])*")/) || [])[1];
+    // Retirés : l'adresse (remise à la suite du lien), les séparateurs et un texte identique au nom du parent.
+    const kids = n.kids.filter((k) => k !== url && !/^text: "?[^\p{L}\p{N}"]{1,3}"?$/u.test(k.text)
+      && !(own && !k.kids.length && /^(?:generic|text|img)\b/.test(k.text) && k.text.includes(own)));
+    let t = n.text;
+    const pointer = t.includes(' [cursor=pointer]');
+    // Conteneur sans nom ni action : seul son contenu compte.
+    if (/^(?:generic|rowgroup|table|cell|row|list|listitem|paragraph|group|strong|emphasis)(?: \[ref=\w+\])?$/.test(t) && kids.length && !url) {
+      if (kids.length === 1 || /^(?:generic|rowgroup|group)/.test(t)) return kids.forEach((k) => print(k, level));
+    }
+    // Nom d'une ligne ou d'une cellule déjà écrit par ses enfants.
+    const name = t.match(/^(row|cell|listitem|table|rowheader|columnheader|gridcell) ("(?:\\.|[^"\\])*")/);
+    if (name && kids.length && letters(spoken({ kids })).includes(letters(name[2]))) t = t.replace(` ${name[2]}`, '');
+    t = t.replace(' [cursor=pointer]', /^(?:link|button|checkbox|radio|tab|menuitem|option|combobox|textbox)\b/.test(t) || !pointer ? '' : ' [clic]');
+    // La référence sert à agir : inutile sur un simple texte.
+    t = !pointer && PLAIN.test(t) ? t.replace(/ \[ref=\w+\]/, '') : t.replace(/\[ref=(\w+)\]/, '#$1');
+    out.push(' '.repeat(level) + t + (url ? ` →${url.text.slice(6)}` : ''));
+    kids.forEach((k) => print(k, level + 1));
+  };
+  root.kids.forEach((k) => print(k, 0));
+  return `${m[1]}${out.join('\n')}${m[3]}\n[#e12 : ref=e12 ; → : url ; conteneurs sans nom et références des simples textes non affichés]`;
+}
+
+// Chrome DevTools : adresses du même site écrites en relatif, textes déjà donnés par le parent retirés.
+function cleanDevtools(text) {
+  if ((text.match(/^\s*uid=\S+ /gm) || []).length < 20) return null;
+  const origin = (text.match(/RootWebArea.*? url="(https?:\/\/[^/"]+)/) || [])[1];
+  const parents = [];
+  const lines = [];
+  for (const line of text.split('\n')) {
+    const p = line.match(/^( *)uid=(\S+)(?: ([A-Za-z]\w*))?(?: ("(?:\\.|[^"\\])*"))?(.*)$/);
+    if (!p) { lines.push(line); continue; }
+    const [, pad, uid, role = 'StaticText', name = '', rest] = p;
+    while (parents.length && parents[parents.length - 1].depth >= pad.length) parents.pop();
+    const up = parents[parents.length - 1];
+    parents.push({ depth: pad.length, name });
+    if (role === 'StaticText' && name && up && up.name === name && !rest.trim()) continue;
+    const short = origin && role !== 'RootWebArea' ? rest.split(`url="${origin}/`).join('url="/') : rest;
+    lines.push(' '.repeat(pad.length / 2) + (role === 'StaticText' ? name : `${uid} ${role}${name && ' ' + name}`) + short.replace(' url="', ' →"').trimEnd());
+  }
+  return `${lines.join('\n')}\n[premier mot de chaque élément : uid ; texte seul sans uid ; → : url${origin ? ` ; adresses en / : ${origin}` : ''}]`;
+}
+
+const cleanPage = (text) => {
+  const forms = [cleanPlaywright(text), cleanDevtools(text)].filter((t) => t && t.length < text.length);
+  return forms[0] || null;
+};
+
 // « 12 résultats :\n[{…}] » : la phrase reste, le JSON est réduit.
-function cleanMixedJson(text, max) {
+function cleanMixedJson(text, table) {
   const m = text.match(/^([^[{]{1,300}?\n)([[{][\s\S]*[\]}])(\s*)$/);
-  const json = m && cleanJson(m[2], max);
+  const json = m && cleanJson(m[2], table);
   return json ? m[1] + json : null;
 }
 
@@ -270,7 +516,7 @@ function cleanMarkup(text) {
   return null;
 }
 
-const cleanOutput = (text, max) => cleanJson(text, max) || cleanMixedJson(text, max) || cleanMarkup(text) || cleanText(text);
+const cleanOutput = (text, table) => cleanJson(text, table) || cleanMixedJson(text, table) || cleanMarkup(text) || cleanText(text);
 
 // ---------- Code et fichiers ----------
 
@@ -540,7 +786,7 @@ function cleanDiff(text) {
 const READS = /^\s*(?:sudo\s+)?(?:cat|head|tail|sed|awk|less|more|bat|nl|diff|type|Get-Content|git\s+(?:-\S+\s+)*blame)\b/;
 const isLogFile = (c) => /\.(?:log|out)\b/.test(c);
 
-function cleanCommand(command, text, max) {
+function cleanCommand(command, text, max, table = max) {
   const parts = command.split(/&&|\|\||;|\n/).filter((c) => c.trim() && !/^\s*cd\s/.test(c));
   if (parts.some((c) => /^\s*git\s+(?:-\S+\s+)*(?:diff|show|log)\b/.test(c))) return cleanDiff(cleanGitLog(text));
   if (parts.some((c) => /^\s*git\s+(?:-\S+\s+)*status\b/.test(c))) return cleanGitStatus(text);
@@ -551,7 +797,7 @@ function cleanCommand(command, text, max) {
     return file ? cleanFile(file[2], text, max) : text;
   }
   const list = groupPaths(text.trim().split('\n'));
-  return list ? list.join('\n') : cleanOutput(text, max);
+  return list ? list.join('\n') : cleanOutput(text, table);
 }
 
 // ---------- Commandes en échec dans Claude Code ----------
@@ -579,29 +825,62 @@ const restoreFailure = (s) => FAILED.test(s) ? `[La commande a échoué]\n${s.re
 
 // ---------- Aiguillage par outil ----------
 
-const worthIt = (before, after) => tokens(before) - tokens(after) >= Math.max(MIN_GAIN, tokens(before) * 0.1);
+const worthIt = (before, after) => tokens(before) - tokens(after) >= Math.max(MIN_GAIN, Math.min(500, tokens(before) * 0.1));
 
 // Au-delà de 50 000 caractères, Claude Code range le résultat MCP dans un fichier que l'agent doit relire
 // morceau par morceau. S'il tient une fois réduit, il est donné directement : autant d'étapes évitées.
 const MCP_LIMIT = 45000;
 
-function largeMcp(message, file, done) {
+function largeMcp(file, done, table) {
   if (!fs.existsSync(file) || fs.statSync(file).size > MAX_UNZIPPED) return null;
-  let full = fs.readFileSync(file, 'utf8');
-  try {
-    // Le fichier contient parfois les blocs MCP plutôt que leur texte.
-    const blocks = JSON.parse(full);
-    if (Array.isArray(blocks) && blocks.every((b) => b && b.type === 'text' && typeof b.text === 'string')) full = blocks.map((b) => b.text).join('\n');
-  } catch { /* texte simple */ }
-  const short = [false, true].map((max) => cleanOutput(full, max)).find((t) => t.length <= MCP_LIMIT);
-  if (!short) return null;
-  const text = `${short}\n[toksobre : résultat complet réduit de ${full.length} à ${short.length} caractères, original dans ${file}]`;
+  const full = savedText(file);
+  let short = cleanPage(full) || cleanOutput(full, table);
+  let note = `résultat complet réduit de ${full.length} à ${short.length} caractères, original dans ${file}`;
+  if (short.length > MCP_LIMIT) {
+    // Toujours trop gros : tous les éléments et leurs champs, avec le début des longs textes.
+    let value;
+    try { value = JSON.parse(full); } catch { return null; }
+    // items : nombre d'éléments gardés dans les listes internes ; le total est noté à côté.
+    const cut = (v, max, items, inner = false) => {
+      if (typeof v === 'string') return v.length > max + 40 ? `${v.slice(0, max)}… [+${v.length - max} caractères]` : v;
+      if (Array.isArray(v)) return (inner ? v.slice(0, items) : v).map((x) => cut(x, max, items, true));
+      if (!isObject(v)) return v;
+      return Object.fromEntries(Object.entries(v).flatMap(([k, x]) => [[k, cut(x, max, items, inner)],
+        ...(inner && Array.isArray(x) && x.length > items ? [[`${k}_total`, x.length]] : [])]));
+    };
+    short = [[1000, Infinity], [400, Infinity], [150, Infinity], [150, 5], [100, 2]]
+      .map(([max, items]) => cleanJson(JSON.stringify(cut(value, max, items)), table)).find((t) => t.length <= MCP_LIMIT);
+    if (!short) return null;
+    note = `longs textes coupés${/_total/.test(short) ? ', longues listes internes limitées (x_total = nombre réel)' : ''} ; pour lire une valeur en entier : node "${SCRIPT_PATH}" voir "${file.replace(/\\/g, '/')}" CHEMIN, par exemple ${Array.isArray(value) ? '0.body' : 'items.0.body'} ; premier élément = 0`;
+  }
+  const text = `${short}\n[toksobre : ${note}]`;
   return done(text, text, text); // pas compté comme un gain : l'agent n'aurait lu qu'une partie du fichier
+}
+
+// Le fichier contient parfois les blocs MCP plutôt que leur texte.
+function savedText(file) {
+  const full = fs.readFileSync(file, 'utf8');
+  try {
+    const blocks = JSON.parse(full);
+    if (Array.isArray(blocks) && blocks.length && blocks.every((b) => b && b.type === 'text' && typeof b.text === 'string')) return blocks.map((b) => b.text).join('\n');
+  } catch { /* texte simple */ }
+  return full;
+}
+
+function show(file, at = '') {
+  try {
+    const v = at.split('.').filter(Boolean).reduce((o, k) => o[k], JSON.parse(savedText(file)));
+    if (v === undefined) throw new Error(`rien à ${at}`);
+    console.log(typeof v === 'string' ? v : JSON.stringify(v));
+  } catch (e) {
+    console.log(`Lecture impossible : ${e.message}`);
+    process.exitCode = 1;
+  }
 }
 
 // Renvoie { response, before, after } ou null s'il n'y a rien à gagner.
 // keep(texte) range l'original et renvoie son chemin.
-function shorten(tool, input, res, keep = () => 'x'.repeat(50), max = false) {
+function shorten(tool, input, res, keep = () => 'x'.repeat(50), max = false, table = max) {
   const done = (before, after, response) => ({ response, before: tokens(before), after: tokens(after) });
   const command = (input && input.command) || '';
 
@@ -609,7 +888,7 @@ function shorten(tool, input, res, keep = () => 'x'.repeat(50), max = false) {
 
   if (tool === 'Bash' || tool === 'PowerShell') {
     if (typeof res === 'string') {
-      const after = cleanCommand(command, res, max);
+      const after = cleanCommand(command, res, max, table);
       if (!worthIt(res, after)) return null;
       const text = withOriginal(res, after);
       return done(res, text, text);
@@ -620,7 +899,7 @@ function shorten(tool, input, res, keep = () => 'x'.repeat(50), max = false) {
       // Claude Code efface ces fichiers au bout d'un moment : l'audit peut ne plus les trouver.
       if (res.persistedOutputSize > MAX_UNZIPPED || !fs.existsSync(res.persistedOutputPath)) return null;
       const full = restoreFailure(fs.readFileSync(res.persistedOutputPath, 'utf8'));
-      const short = cleanCommand(command, full, max);
+      const short = cleanCommand(command, full, max, table);
       if (short.length > 12000 || !worthIt(full, short)) return null;
       const { persistedOutputPath, persistedOutputSize, ...others } = res;
       const text = `${short}\n[toksobre : raccourci, original dans ${persistedOutputPath}]`;
@@ -629,7 +908,7 @@ function shorten(tool, input, res, keep = () => 'x'.repeat(50), max = false) {
     const stdout = restoreFailure(res.stdout);
     const stderr = res.stderr || '';
     const both = stdout + (stderr && '\n' + stderr);
-    const out = cleanCommand(command, stdout, max);
+    const out = cleanCommand(command, stdout, max, table);
     const err = stderr && cleanText(stderr);
     if (worthIt(both, out + err)) {
       const text = withOriginal(both, out);
@@ -672,13 +951,13 @@ function shorten(tool, input, res, keep = () => 'x'.repeat(50), max = false) {
     const name = tool.split('__').pop();
     if (/read|file|source|content/i.test(name) && !/list|search|find|tree/i.test(name) && Object.keys(input || {}).some((k) => /path|file|uri/i.test(k))) return null;
     const saved = typeof res === 'string' && res.match(/^Error: result \([\s\S]{1,80}? characters[\s\S]*?Output has been saved to (.+?\.(?:txt|json))\.?\s/);
-    if (saved) return largeMcp(res, saved[1], done);
+    if (saved) return largeMcp(saved[1], done, table);
     const blocks = Array.isArray(res) ? res : res && Array.isArray(res.content) ? res.content : typeof res === 'string' ? [{ type: 'text', text: res }] : null;
     if (!blocks || !blocks.some((b) => b.type === 'text' && typeof b.text === 'string')) return null;
     const isText = (b) => b.type === 'text' && typeof b.text === 'string';
     const before = blocks.filter(isText).map((b) => b.text).join('\n');
     // Images et liens passent tels quels, à leur place.
-    const clean = (t) => (groupPaths(t.trim().split('\n')) || [cleanOutput(t, max)]).join('\n');
+    const clean = (t) => (groupPaths(t.trim().split('\n')) || [cleanPage(t) || cleanOutput(t, table)]).join('\n');
     const cleaned = blocks.map((b) => isText(b) ? { ...b, text: clean(b.text) } : b);
     const after = cleaned.filter(isText).map((b) => b.text).join('\n');
     if (!worthIt(before, after)) return null;
@@ -760,7 +1039,7 @@ function hook(input, agent) {
   }
   if (event !== 'PostToolUse') return null;
   if (input.permission_mode === 'auto' && /\[toksobre-echec\]"$/.test((input.tool_input || {}).command || '')) fs.rmSync(AUTO(), { force: true });
-  const r = shorten(input.tool_name, input.tool_input, input.tool_response, saveOriginal, options().max);
+  const r = shorten(input.tool_name, input.tool_input, input.tool_response, saveOriginal, options().max, options().max || readsTables(input.model));
   if (!r) return null;
   if (r.after < r.before) {
     fs.mkdirSync(DIR, { recursive: true, mode: 0o700 });
@@ -909,7 +1188,7 @@ function gainOf(call, e, max) {
   const res = e.failed && call.tool === 'Bash' && markFailure(call.input) ? e.text : e.res;
   // Le texte de l'historique ne contient pas les pages d'un PDF : r.before est alors plus juste.
   let r = null;
-  try { r = res && shorten(call.tool, call.input, res, undefined, max); } catch { /* entrée illisible : comptée sans gain */ }
+  try { r = res && shorten(call.tool, call.input, res, undefined, max, max || readsTables(e.model)); } catch { /* entrée illisible : comptée sans gain */ }
   return r ? { n: r.before, gain: Math.max(0, r.before - r.after) } : { gain: 0 };
 }
 
@@ -927,6 +1206,7 @@ async function audit(max, project) {
       const session = codex ? path.basename(file, '.jsonl').slice(-36) : parts[1].replace('.jsonl', '');
       let group = null;
       const calls = {};
+      let model = '';
       const usage = new Map();
       for await (const line of readline.createInterface({ input: fs.createReadStream(file), crlfDelay: Infinity })) {
         let o, list;
@@ -938,7 +1218,9 @@ async function audit(max, project) {
         if (o.timestamp > group.last) group.last = o.timestamp;
         // Un même message est écrit sur plusieurs lignes, avec le même compteur.
         if (o.message && o.message.usage) usage.set(o.message.id, o.message.usage);
+        if (o.message && o.message.model) model = o.message.model;
         for (const e of list) {
+          e.model = model;
           if (e.tool) calls[e.id] = e;
           const call = !e.tool && calls[e.id];
           const { n = tokens(e.tool ? JSON.stringify(e.input) : e.text || ''), gain } = call ? gainOf(call, e, max) : {};
@@ -987,11 +1269,14 @@ async function advise(project) {
   for (const file of jsonlFiles(path.join(CLAUDE, 'projects'))) {
     if (project && !slug(path.relative(path.join(CLAUDE, 'projects'), file).split(path.sep)[0]).includes(slug(project))) continue;
     const open = {};
+    let model = '';
     for await (const line of readline.createInterface({ input: fs.createReadStream(file), crlfDelay: Infinity })) {
       let o, list;
       try { o = JSON.parse(line); list = events(o); } catch { continue; }
       if (o.timestamp && (!first || o.timestamp < first)) first = o.timestamp;
+      if (o.message && o.message.model) model = o.message.model;
       for (const e of list) {
+        e.model = model;
         if (/^mcp__/.test(e.tool || '')) { open[e.id] = e; continue; }
         const call = !e.tool && open[e.id];
         if (!call) continue;
@@ -1043,6 +1328,7 @@ const HELP = `toksobre : moins de tokens inutiles dans Claude Code et Codex
   toksobre lire FICHIER   affiche le texte d'un docx, xlsx, pptx, odt ou pdf
   toksobre stats [PROJET]   affiche les tokens évités
   toksobre conseils [PROJET]   montre ce que coûtent les MCP et quoi régler
+  toksobre voir FICHIER CHEMIN   affiche une valeur d'un gros résultat MCP
   toksobre uninstall   retire tout des configurations`;
 
 if (require.main === module) {
@@ -1054,7 +1340,8 @@ if (require.main === module) {
   else if (cmd === 'audit') audit([arg, ...rest].includes('--max'), [arg, ...rest].find((a) => a && !a.startsWith('--')));
   else if (cmd === 'conseils') advise(arg);
   else if (cmd === 'lire') readDocument(arg);
+  else if (cmd === 'voir') show(arg, rest[0]);
   else console.log(HELP);
 }
 
-module.exports = { cleanText, cleanJson, compact, cleanJava, cleanComments, skeleton, cleanFile, officeText, cleanCommand, cleanMarkup, groupLog, groupPaths, markFailure, shorten, coach, hook, events, withHooks, withoutHooks };
+module.exports = { cleanText, cleanJson, compact, phrases, tables, references, cleanPage, readsTables, cleanJava, cleanComments, skeleton, cleanFile, officeText, cleanCommand, cleanMarkup, groupLog, groupPaths, markFailure, shorten, coach, hook, events, withHooks, withoutHooks };

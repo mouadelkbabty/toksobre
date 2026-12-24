@@ -67,8 +67,9 @@ En mode normal, toksobre ne touche pas au texte exact du code que l'agent peut m
 
 | Contenu | Résultat |
 |---|---|
-| Résultats MCP en JSON | valeurs communes écrites une seule fois, URL déduites d'un autre champ, noms de champs gardés, sans perte |
-| Résultats MCP de plus de 50 000 caractères | donnés directement s'ils tiennent une fois réduits, au lieu d'un fichier à relire par morceaux |
+| Résultats MCP en JSON | sans perte, voir [Les MCP en détail](#les-mcp-en-détail) |
+| Pages web vues par un navigateur MCP (Playwright, Chrome DevTools) | arbre allégé ; actions, textes et adresses gardés |
+| Résultats MCP de plus de 50 000 caractères | donnés directement, au lieu d'un fichier à relire par morceaux |
 | Logs (Java, syslog, Apache, nginx, JSON) | une ligne par type de message avec le nombre, trois exemples pour chaque type d'alerte |
 | Stack traces (Java, Kotlin, .NET, Node, Python) | ton code et les causes restent ; piles répétées retirées |
 | Builds et tests (Maven, Gradle, npm, pip, Cargo, Docker, mocha, jest, pytest) | téléchargements et tests réussis regroupés, échecs intacts |
@@ -83,6 +84,28 @@ En mode normal, toksobre ne touche pas au texte exact du code que l'agent peut m
 `--max` ajoute : longs commentaires réduits à la première phrase, corps des longues fonctions masqué, fichiers JSON et txt réduits, tableaux JSON sans noms de champs quand c'est plus court.
 
 Les numéros de ligne du code restent justes. Une lecture ciblée (`offset`, `limit` ou `pages`) n'est jamais modifiée. Un fichier lu par un serveur MCP non plus.
+
+## Les MCP en détail
+
+**JSON, sans perte.** toksobre essaie plusieurs écritures et garde la plus courte :
+
+- les valeurs communes à tous les éléments sont écrites une seule fois ;
+- une adresse qui contient un autre champ devient `https://…/issues/{number}` ;
+- les phrases de modèle répétées dans les issues, PR ou tickets, et les débuts d'adresses répétés, sont écrits une fois puis remplacés par un code court ;
+- un objet déjà écrit est remplacé par son chemin ;
+- les listes deviennent un tableau, avec les noms de champs dans l'en-tête.
+
+**Adapté au modèle.** Le tableau n'est utilisé qu'avec Opus, Sonnet, Fable et Mythos. Avec Haiku, Codex ou un modèle inconnu, les noms de champs restent dans chaque élément : un [test publié par terse-mcp](https://pypi.org/project/terse-mcp/) montre que les petits modèles lisent moins bien les tableaux.
+
+**Pages web.** Les conteneurs sans nom, les noms répétés et les références des simples textes sont retirés. Chaque élément cliquable garde sa référence.
+
+**Très gros résultats.** Si le résultat ne tient toujours pas, l'agent reçoit tous les éléments avec le début des longs textes, et la commande pour lire une valeur en entier :
+
+```bash
+node toksobre.js voir FICHIER 12.body
+```
+
+**Vérifié :** 41 274 reconstructions exactes du JSON d'origine, par un décodeur séparé, sur des données réelles et aléatoires. Sur six pages Playwright, 1 316 éléments cliquables sur 1 316 gardés, avec tous les textes et toutes les adresses. Seule exception au « sans perte » : une donnée encodée de plus de 400 caractères (une image en base64, par exemple) est remplacée par sa taille.
 
 ## Comparaison
 
@@ -103,23 +126,34 @@ Entre parenthèses : part des informations utiles encore présentes (échec, typ
 
 \* Commande RTK choisie à la main (`rtk test`, `rtk log`, `rtk read -l aggressive`). Son hook ne l'applique pas seul ici.
 
-Résultats MCP (vrais serveurs fichiers et git, réponses réelles des API GitHub et npm), RTK ne les traite pas :
+### Résultats MCP
+
+31 réponses, 451 000 tokens : captures réelles publiées par context-mode, vrais serveurs lancés sur place (Playwright, fichiers, git), et exemples publics de GitHub et Jira. Les 5 autres pages Playwright et les réponses Jira et Confluence n'ont été ajoutées qu'après la première version de ces règles. RTK ne traite pas les MCP.
+Entre parenthèses : part du contenu encore présente. Pour toksobre, tout est reconstructible.
 
 | Contenu | toksobre | Headroom | Kompact |
 |---|---|---|---|
-| Issues GitHub | −60 % (100) | −17 % (100) | −47 % (77) |
-| Pull requests GitHub | −84 % (100) | −17 % (100) | −56 % (100) |
-| Check runs GitHub | −36 % (100) | −23 % (100) | −51 % (91) |
-| Recherche npm | −28 % (100) | −63 % (53) | −49 % (75) |
-| Arborescence de fichiers | −52 % (100) | −49 % (100) | −62 % (79) |
-| `git log`, `git show`, fichier Java | 0 % (100) | 0 % (100) | −10 à −91 % (16 à 76) |
+| Playwright, Hacker News | −55 % | 0 % | 0 % |
+| Playwright, 5 autres pages | −35 à −47 % | 0 % | 0 à −1 %, et une page vidée |
+| Chrome DevTools, Wikipédia | −19 % | −4 % | −31 % (47) |
+| GitHub, 40 issues avec de longs textes | −11 % | −76 % (21) | −35 % (50) |
+| GitHub, 25 PR avec leurs checks | −19 % | −33 % (49) | −60 % (29) |
+| GitHub, 6 PR complètes | −90 % | −17 % (100) | −56 % (100) |
+| Lint en JSON | −47 % | −2 % (100) | −41 % (84) |
+| Jira, 3 réponses | −31 à −60 % | −22 à −30 % (100) | −53 à −100 % (0 à 71) |
+| Recherche npm | −49 % | −63 % (54) | −49 % (74) |
+| Fichier Java, `git log`, `git show` | 0 % | 0 % | −10 à −91 % (3 à 79) |
+| **Total** | **−37 %** | **−18 %** | **−39 %, contenu perdu** |
 
-Les exemples GitHub viennent des jeux de test d'Octokit et se ressemblent beaucoup : compte sur moins en usage réel.
+Avec Haiku ou Codex, le total est de −27 %.
+
+terse-mcp, compressmcp, mcpslim et mcp-rtk n'ont pas été testés ici : ne les considère pas comme battus.
 
 À savoir : RTK et Headroom permettent aussi de retrouver l'original. Headroom a tourné sans son modèle d'IA, impossible à télécharger pendant ce test. Il laisse volontairement les fichiers lus intacts pour ne pas gêner les modifications. Trois formats de logs sur dix ne sont pas reconnus par toksobre (0 %).
 
 ## Limites
 
+- Un long texte (corps d'une issue, page de documentation) n'est pas résumé : c'est ce qui limite le gain sur ces résultats.
 - **L'effet sur la qualité des réponses n'a pas été mesuré**, ni l'effet sur le coût total d'une tâche. [Des bancs d'essai indépendants](https://cc.bruniaux.com/token-savings/) ont vu le coût monter avec des outils de ce type. Si l'agent relit souvent les mêmes fichiers avec `--max`, reviens au mode normal.
 - Codex lit les fichiers par commandes : seul un `cat fichier` simple est réduit. Il n'indique pas non plus le code de sortie quand une sortie est remplacée, et affiche « Blocked » même si la commande a bien été exécutée.
 - Dans Claude Code, une commande en échec n'est réduite que pour les outils de build et de test courants. toksobre ajoute alors `|| echo "[toksobre-echec]"` à la commande. En mode auto, si une commande ainsi modifiée n'aboutit pas, toksobre arrête de le faire jusqu'à la prochaine installation.

@@ -5,7 +5,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
-const { cleanText, cleanJson, compact, cleanJava, cleanFile, cleanCommand, cleanMarkup, groupPaths, markFailure, shorten, coach, hook, withHooks, withoutHooks } = require('./toksobre.js');
+const { cleanText, cleanJson, compact, cleanPage, readsTables, cleanJava, cleanFile, cleanCommand, cleanMarkup, groupPaths, markFailure, shorten, coach, hook, withHooks, withoutHooks } = require('./toksobre.js');
 
 const times = (n, f) => Array.from({ length: n }, (_, i) => f(i));
 const beats = times(40, (i) => `2026-12-24 08:10:${10 + i} INFO Heartbeat from P${i}`);
@@ -92,26 +92,53 @@ test('barres de progression, couleurs, CRLF', () => {
   assert.equal(cleanText('10%\r50%\r100%\r\n\x1b[32mOK\x1b[0m\r\n'), '100%\nOK\n');
 });
 
-// Reconstruit le JSON d'origine à partir de communs, deduits et elements.
-function expand(v) {
-  if (Array.isArray(v)) return v.map(expand);
-  if (!v || typeof v !== 'object') return v;
-  if (v.elements && Object.keys(v).every((k) => ['communs', 'deduits', 'elements'].includes(k))) {
-    return v.elements.map((e) => fill(merge(v.communs || {}, expand(e)), v.deduits || {}));
+// Décodeur indépendant : reconstruit le JSON à partir de la sortie réduite, sans utiliser toksobre.js.
+function decode(text) {
+  const lines = text.split('\n');
+  const codes = {};
+  while (/^\[Textes|^[~§¤¬]\d+ = /.test(lines[0])) { const m = lines.shift().match(/^([~§¤¬]\d+) = (.*)$/); if (m) codes[m[1]] = JSON.parse(m[2]); }
+  const words = (v) => typeof v === 'string' ? v.split('\n').map((l) => codes[l] ?? l.replace(/^[~§¤¬]\d+(?=\/)/, (c) => codes[c] ?? c)).join('\n') : Array.isArray(v) ? v.map(words) : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, words(x)])) : v;
+  if (!/^\[Tableau/.test(lines[0])) { const last = lines[lines.length - 1]; const raw = JSON.parse(lines[0]); return words(/^\[«/.test(last) ? unref(raw) : expand(raw)); }
+  lines.shift();
+  const tables = {};
+  let root = '→T1';
+  if (!/^T\d+ · /.test(lines[0])) root = JSON.parse(lines.shift());
+  while (lines.length) {
+    const [, id, n] = lines.shift().match(/^(T\d+) · (\d+) lignes$/);
+    const lay = {};
+    let m;
+    while ((m = lines[0].match(/^(?:([\w.[\]$@ -]+?)\[\] )?(communs|deduits|debuts|colonnes) (.*)$/))) { lines.shift(); (lay[m[1] || ''] ??= {})[m[2]] = m[2] === 'colonnes' ? (m[3] ? m[3].split('|') : []) : JSON.parse(m[3]); }
+    (lay[''] ??= {}).colonnes = lines[0] ? lines[0].split('|') : []; lines.shift();
+    tables['→' + id] = Array.from({ length: +n }, () => { const p = { s: lines.shift(), i: 0 }; return row(p, lay, ''); });
   }
-  return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, expand(x)]));
+  const fill = (v) => typeof v === 'string' && tables[v] ? tables[v].map(fill) : Array.isArray(v) ? v.map(fill) : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, fill(x)])) : v;
+  return words(fill(root));
+}
+function row(p, lay, at) {
+  const l = lay[at] || {}, flat = { ...(l.communs || {}) };
+  (l.colonnes || []).forEach((c, k) => {
+    if (k) { if (p.s[p.i] !== '|') throw Error('séparateur ' + p.s.slice(p.i, p.i + 40)); p.i++; }
+    const ch = p.s[p.i]; let v;
+    const sub = at ? `${at}[].${c}` : c;
+    if (ch === undefined || ch === '|' || ch === ')') return;
+    if (ch === '(' ) { v = []; while (p.s[p.i] === '(') { p.i++; v.push(row(p, lay, sub)); p.i++; } }
+    else if (ch === '"' || ch === '[' || ch === '{') { let d = 0, q = false, j = p.i; do { const x = p.s[j]; if (q) { if (x === '\\') j++; else if (x === '"') q = false; } else if (x === '"') q = true; else if (x === '[' || x === '{') d++; else if (x === ']' || x === '}') d--; j++; } while (d || q); v = JSON.parse(p.s.slice(p.i, j)); p.i = j; }
+    else { let j = p.i; while (j < p.s.length && p.s[j] !== '|' && p.s[j] !== ')') j++; const r = p.s.slice(p.i, j); p.i = j; try { v = JSON.parse(r); } catch { v = r; } }
+    flat[c] = l.debuts?.[c] ? l.debuts[c] + v : v;
+  });
+  for (const [k, t] of Object.entries(l.deduits || {})) flat[k] = t.replace(/\{([\w.$@ -]+)\}/, (m, j) => flat[j]);
+  const out = {};
+  for (const [k, v] of Object.entries(flat)) { const ps = k.split('.'); let o = out; for (const x of ps.slice(0, -1)) o = o[x] ??= {}; o[ps.at(-1)] = v; }
+  return out;
 }
 const obj = (x) => x && typeof x === 'object' && !Array.isArray(x);
-const merge = (a, b) => {
-  const out = { ...a };
-  for (const k in b) out[k] = obj(a[k]) && obj(b[k]) ? merge(a[k], b[k]) : b[k];
-  return out;
-};
-const fill = (o, d) => {
-  const out = { ...o };
-  for (const k in d) out[k] = obj(d[k]) ? fill(out[k] || {}, d[k]) : d[k].replace(/\{(\w+)\}/, (m, j) => out[j]);
-  return out;
-};
+const merge = (a, b) => { const o = { ...a }; for (const k in b) o[k] = obj(a[k]) && obj(b[k]) ? merge(a[k], b[k]) : b[k]; return o; };
+const put = (o, d) => { const r = { ...o }; for (const k in d) r[k] = obj(d[k]) ? put(r[k] || {}, d[k]) : d[k].replace(/\{(\w+)\}/, (m, j) => r[j]); return r; };
+function expand(v) { if (Array.isArray(v)) return v.map(expand); if (!obj(v)) return v; if (v.elements) return v.elements.map((e) => put(merge(v.communs || {}, expand(e)), v.deduits || {})); return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, expand(x)])); }
+function unref(root) {
+  const go = (v) => { if (typeof v === 'string' && v[0] === '→') { let o = root; for (const x of v.slice(1).split(/[.[\]]/).filter(Boolean)) o = o[x]; return go(o); } if (Array.isArray(v)) return v.map(go); if (!obj(v)) return v; const { deduits, ...r } = v; const o = Object.fromEntries(Object.entries(r).map(([k, x]) => [k, go(x)])); let d = { ...(deduits || {}) }; while (Object.keys(d).length) for (const k in d) { const b = d[k].match(/^\{(\w+)\}/)[1]; if (b in o) { o[k] = o[b] + d[k].slice(b.length + 2); delete d[k]; } } return o; };
+  return go(root);
+}
 
 test('JSON : regroupement réversible, noms de champs gardés', () => {
   const issue = (i) => ({ number: i, state: 'open', url: `https://api.example.com/repos/a/b/issues/${i}/comments`, user: { login: `u${i % 3}`, type: 'User', page: `https://example.com/people/u${i % 3}` }, labels: i % 2 ? [] : [{ name: 'bug' }], ...(i % 4 ? {} : { milestone: null }) });
@@ -123,17 +150,46 @@ test('JSON : regroupement réversible, noms de champs gardés', () => {
   assert.equal(out.items.elements[7].number, 7);
 });
 
-test('JSON : aller-retour exact sur 3 000 données aléatoires', () => {
-  let seed = 3;
+test('JSON : aller-retour exact sur 4 000 données aléatoires, avec et sans tableau', () => {
+  let seed = 5;
   const r = (n) => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) % n;
-  const words = ['', 'a', '1', '12', 'http://x/1/12/y', 'https://exemple.fr/item/12', '{id}', 'é"\\\n', '0'];
-  const value = (d) => [() => r(20), () => words[r(words.length)], () => null, () => r(2) === 0, () => words[4 + r(2)] + r(30),
-    () => (d ? times(r(7), () => value(d - 1)) : 0), () => (d ? record(d - 1) : 1)][r(7)]();
-  const record = (d) => Object.fromEntries(['id', 'nom', 'url', 'x', 'y'].filter(() => r(5)).map((k) => [k, value(d)]));
-  for (let i = 0; i < 3000; i++) {
-    const rows = times(4 + r(5), (n) => ({ id: n, k: 'https://exemple.fr/item/' + n, ...record(2) }));
-    assert.deepEqual(expand(compact({ rows })), { rows });
+  const words = ['', 'a', '1', '12', 'true', 'http://exemple.fr/liste/1/12', '{id}', 'é"\\\n|', '(x)', '~', 'a|b', ' b', 'x ', '→T1x', 'https://exemple.fr/liste/abc'];
+  const value = (d) => [() => r(20), () => words[r(words.length)], () => null, () => r(2) === 0, () => 'https://exemple.fr/liste/' + r(30),
+    () => (d ? times(r(6), () => value(d - 1)) : 0), () => (d ? record(d - 1) : 1), () => 'Une phrase assez longue pour être répétée souvent ici.\nfin ' + r(3)][r(8)]();
+  const record = (d) => Object.fromEntries(['id', 'nom', 'url', 'x', 'y.z', 'liste'].filter(() => r(5)).map((k) => [k, value(d)]));
+  for (let i = 0; i < 2000; i++) {
+    const data = { rows: times(2 + r(6), (n) => ({ id: n, k: 'https://exemple.fr/item/' + n, ...record(2) })), un: record(2) };
+    for (const table of [false, true]) assert.deepEqual(decode(cleanJson(JSON.stringify(data), table)), data);
   }
+});
+
+test('JSON : tableau pour Opus et Sonnet, noms de champs gardés pour les autres', () => {
+  assert.ok(readsTables('claude-opus-5-6') && readsTables('claude-sonnet-5-6'));
+  assert.ok(!readsTables('claude-haiku-5-5') && !readsTables('gpt-5') && !readsTables(undefined));
+  const text = JSON.stringify(times(40, (i) => ({ identifiant: i, description: 'd' + i, valeur: i * 7 })));
+  const call = (model) => hook({ hook_event_name: 'PostToolUse', tool_name: 'mcp__x__liste', tool_input: {}, tool_response: [{ type: 'text', text }], model }, 'claude').hookSpecificOutput.updatedToolOutput[0].text;
+  assert.match(call('claude-opus-5-6'), /^\[Tableau[\s\S]*\nidentifiant\|description\|valeur\n0\|d0\|0\n/);
+});
+
+test('page Playwright : actions, textes et adresses gardés', () => {
+  const page = ['### Page', '```yaml', '- generic [ref=e1]:', '  - row "1. Aide (site.fr)" [ref=e2]:', '    - cell "1." [ref=e3]', '    - cell "Aide (site.fr)" [ref=e4]:',
+    '      - link "Aide" [ref=e5] [cursor=pointer]:', '        - /url: https://site.fr/aide', '      - text: (site.fr)',
+    ...times(20, (i) => `  - button "Porte ${i}" [ref=e${i + 10}] [cursor=pointer]`), '  - generic [ref=e40] [cursor=pointer]: Ouvrir', '```'].join('\n');
+  const out = cleanPage(page);
+  assert.match(out, /link "Aide" #e5 →https:\/\/site\.fr\/aide/);
+  assert.match(out, /button "Porte 19" #e29/);
+  assert.match(out, /generic #e40 \[clic\]: Ouvrir/);
+  assert.match(out, /\(site\.fr\)/);
+  assert.ok(!out.includes('row "1. Aide'));
+  assert.equal(cleanPage('- pas une page'), null);
+});
+
+test('page Chrome DevTools : identifiants gardés, adresses relatives', () => {
+  const page = ['uid=1_0 RootWebArea "Doc" url="https://site.fr/doc"', ...times(25, (i) => `  uid=1_${i + 1} link "L${i}" url="https://site.fr/p/${i}"`), '  uid=1_40 "  un texte "'].join('\n');
+  const out = cleanPage(page);
+  assert.match(out, /1_25 link "L24" →"\/p\/24"/);
+  assert.match(out, /adresses en \/ : https:\/\/site\.fr/);
+  assert.match(out, /"  un texte "/);
 });
 
 test('JSON : grands nombres intacts, texte autour gardé, tableau en mode max', () => {
@@ -142,8 +198,6 @@ test('JSON : grands nombres intacts, texte autour gardé, tableau en mode max', 
   const pris = JSON.stringify(times(9, () => ({ elements: 1, a: 'xxxxxxxxxxxxxxxxxxxx' })));
   assert.equal(cleanJson(pris), pris);
   const rows = times(20, (i) => ({ id: i, etat: 'ouvert', nom: 'n' + i }));
-  const wide = times(20, (i) => ({ identifiant: i, description: 'd' + i }));
-  assert.deepEqual(JSON.parse(cleanJson(JSON.stringify(wide), true)).lignes.map((l) => ({ identifiant: l[0], description: l[1] })), wide);
   assert.match(cleanCommand('gh x', `20 résultats :\n${JSON.stringify(rows, null, 2)}`), /^20 résultats :\n\{"communs"/);
 });
 
@@ -279,6 +333,13 @@ test('MCP trop gros : donné directement quand il tient une fois réduit', () =>
   const r = shorten('mcp__x__liste', {}, message);
   assert.match(r.response, /"titre":"Porte 599"/);
   assert.ok(r.response.length < 46000);
+  const long = times(60, (i) => ({ number: i, body: `texte ${i} ` + times(400, (n) => `mot${(i * 31 + n * 7) % 997}`).join(' ') }));
+  fs.writeFileSync(file, JSON.stringify(long));
+  const cut = shorten('mcp__x__liste', {}, message).response;
+  assert.match(cut, /texte 59/);
+  assert.match(cut, /voir ".*" CHEMIN/);
+  const shown = spawnSync('node', [path.join(__dirname, 'toksobre.js'), 'voir', file, '59.body'], { encoding: 'utf8' }).stdout;
+  assert.equal(shown.trimEnd(), long[59].body.trimEnd());
   fs.writeFileSync(file, 'x y '.repeat(30000));
   assert.equal(shorten('mcp__x__liste', {}, message), null);
 });

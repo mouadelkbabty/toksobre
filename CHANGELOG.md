@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.0
+
+- MCP en JSON : tableaux, phrases et débuts d'adresses répétés, objets déjà écrits. Toujours sans perte.
+- Format adapté au modèle : tableau pour Opus, Sonnet, Fable et Mythos, noms de champs gardés pour les autres.
+- Pages Playwright et Chrome DevTools allégées, sans perdre d'action, de texte ni d'adresse.
+- Très gros résultats MCP : tous les éléments avec le début des longs textes, et la commande `voir`.
+- Correction : une donnée encodée dans une adresse web n'est plus coupée.
+
 ## 0.5.0
 
 - Résultats MCP en JSON : valeurs communes et URL déduites écrites une seule fois, sans perte.
