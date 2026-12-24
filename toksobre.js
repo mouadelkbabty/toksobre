@@ -101,8 +101,10 @@ function dropPassedTests(lines) {
 
 const shortenBlobs = (s) => s.replace(/[A-Za-z0-9+/]{400,}={0,2}/g, (m) => `[… ${m.length} caractères encodés]`);
 
+// Coupe seulement les lignes minifiées. Un long paragraphe contient beaucoup d'espaces : il reste entier.
 function shortenLines(s) {
-  return s.split('\n').map((l) => l.length > 3000 ? `${l.slice(0, 800)} [… ${l.length - 1000} caractères] ${l.slice(-200)}` : l).join('\n');
+  const minified = (l) => l.length > 3000 && (l.match(/\s/g) || []).length < l.length * 0.04;
+  return s.split('\n').map((l) => minified(l) ? `${l.slice(0, 800)} [… ${l.length - 1000} caractères] ${l.slice(-200)}` : l).join('\n');
 }
 
 // Vrai journal : une entrée par type de message, dans l'ordre d'apparition.
@@ -155,7 +157,6 @@ function cleanText(text) {
 // [{a:1,b:2},{a:3,b:2}…] → {"communs":{"b":2},"colonnes":["a"],"lignes":[[1],[3]]}
 function toTable(v) {
   if (Array.isArray(v)) {
-    const isObject = (o) => o && typeof o === 'object' && !Array.isArray(o);
     const keys = v.length >= 5 && v.every(isObject) ? Object.keys(v[0]) : [];
     if (keys.length > 1 && v.every((o) => Object.keys(o).join('\0') === keys.join('\0'))) {
       const same = keys.filter((k) => v.every((o) => JSON.stringify(o[k]) === JSON.stringify(v[0][k])));
@@ -172,24 +173,90 @@ function toTable(v) {
   return v;
 }
 
-// Renvoie null si le texte n'est pas du JSON.
-function cleanJson(text) {
+const isObject = (o) => Boolean(o) && typeof o === 'object' && !Array.isArray(o);
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+// Sépare ce qui est commun à tous les objets, ce qui se déduit d'un autre champ, et le reste.
+// Les noms de champs restent dans chaque élément : rien n'est à deviner par la position.
+function factor(rows) {
+  const common = {}, derived = {};
+  const rest = rows.map(() => ({}));
+  const keys = Object.keys(rows[0]).filter((k) => rows.every((r) => k in r));
+  for (const k of keys) {
+    const values = rows.map((r) => r[k]);
+    if (values.every((v) => same(v, values[0]))) { common[k] = values[0]; continue; }
+    if (values.every((v) => isObject(v) && Object.keys(v).length)) {
+      const sub = factor(values);
+      if (Object.keys(sub.common).length) common[k] = sub.common;
+      if (Object.keys(sub.derived).length) derived[k] = sub.derived;
+      sub.rest.forEach((v, i) => { if (Object.keys(v).length) rest[i][k] = v; });
+      continue;
+    }
+    // "https://…/issues/12" avec number: 12 → "https://…/issues/{number}"
+    const base = typeof values[0] === 'string' && values[0].length > 15 && keys.find((j) => {
+      if (j === k || !/^\w+$/.test(j) || derived[j] || !['string', 'number'].includes(typeof rows[0][j]) || rows.every((r) => same(r[j], rows[0][j]))) return false;
+      const model = templateOf(values[0], rows[0][j], j);
+      return model && rows.every((r) => typeof r[k] === 'string' && ['string', 'number'].includes(typeof r[j]) && templateOf(r[k], r[j], j) === model);
+    });
+    if (base) derived[k] = templateOf(values[0], rows[0][base], base);
+    else values.forEach((v, i) => { rest[i][k] = compact(v); });
+  }
+  rows.forEach((r, i) => Object.keys(r).forEach((k) => { if (!keys.includes(k)) rest[i][k] = compact(r[k]); }));
+  return { common, derived, rest };
+}
+
+function templateOf(text, value, name) {
+  const v = String(value);
+  const i = v && !/[{}]/.test(text) ? text.lastIndexOf(v) : -1;
+  return i < 0 ? null : `${text.slice(0, i)}{${name}}${text.slice(i + v.length)}`;
+}
+
+function compact(v) {
+  if (Array.isArray(v)) {
+    if (v.length >= 2 && v.every((o) => isObject(o) && Object.keys(o).length)) {
+      const { common, derived, rest } = factor(v);
+      const out = {
+        ...(Object.keys(common).length && { communs: common }),
+        ...(Object.keys(derived).length && { deduits: derived }),
+        elements: rest,
+      };
+      if (JSON.stringify(out).length < JSON.stringify(v).length * 0.95) return out;
+    }
+    return v.map(compact);
+  }
+  return isObject(v) ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, compact(x)])) : v;
+}
+
+const LEGEND = '[communs : valeurs identiques dans tous les éléments ; deduits : remplacer {champ} par sa valeur]';
+
+// Renvoie null si le texte n'est pas du JSON. En mode max, les objets deviennent des lignes de tableau.
+function cleanJson(text, max) {
   const t = text.trim();
   if (!/^[[{]/.test(t)) return null;
   try {
     const value = JSON.parse(t);
     // Retire seulement les espaces hors des chaînes.
     const min = t.replace(/("(?:\\.|[^"\\])*")|\s+/g, (m, str) => str || '');
-    // Tableau seulement si l'aller-retour est exact (grands nombres, clés en double…).
-    const table = JSON.stringify(value) === min ? JSON.stringify(toTable(value)) : min;
-    return shortenBlobs(table.length < min.length ? table : min);
+    // Regroupement seulement si l'aller-retour est exact (grands nombres, clés en double…).
+    if (JSON.stringify(value) !== min || /"(?:communs|deduits|elements|colonnes|lignes)":/.test(min)) return shortenBlobs(min);
+    const forms = [compact(value), ...(max ? [toTable(value)] : [])].map((v) => JSON.stringify(v));
+    const out = forms.sort((a, b) => a.length - b.length)[0];
+    const legend = /"communs":|"deduits":/.test(out) ? `\n${LEGEND}` : '';
+    return shortenBlobs(out.length + legend.length < min.length ? out + legend : min);
   } catch { return null; }
+}
+
+// « 12 résultats :\n[{…}] » : la phrase reste, le JSON est réduit.
+function cleanMixedJson(text, max) {
+  const m = text.match(/^([^[{]{1,300}?\n)([[{][\s\S]*[\]}])(\s*)$/);
+  const json = m && cleanJson(m[2], max);
+  return json ? m[1] + json : null;
 }
 
 function cleanJsonLines(text) {
   const lines = text.trim().split('\n');
   if (lines.length < 5 || !lines.every((l) => l.startsWith('{'))) return null;
-  const out = cleanJson(`[${lines.join(',')}]`);
+  const out = cleanJson(`[${lines.join(',')}]`, true);
   return out && out.length < text.length ? out : null;
 }
 
@@ -203,7 +270,7 @@ function cleanMarkup(text) {
   return null;
 }
 
-const cleanOutput = (text) => cleanJson(text) || cleanMarkup(text) || cleanText(text);
+const cleanOutput = (text, max) => cleanJson(text, max) || cleanMixedJson(text, max) || cleanMarkup(text) || cleanText(text);
 
 // ---------- Code et fichiers ----------
 
@@ -290,15 +357,21 @@ function skeleton(text) {
 function cleanJava(text) {
   const lines = text.split('\n');
   for (let i = 0; i < lines.length; i++) {
-    // Imports regroupés par package, sans perte.
-    if (/^import [\w.*]+;\s*$/.test(lines[i])) {
+    // Imports regroupés par package, sans perte et dans l'ordre.
+    if (/^(?:import|using) [\w.*]+;?\s*$/.test(lines[i])) {
       let j = i, n = 0;
-      const packages = new Map();
-      for (let m; j < lines.length && ((m = lines[j].match(/^import ([\w.]+)\.([\w*]+);\s*$/)) || !lines[j].trim()); j++) {
-        if (m) { packages.set(m[1], [...(packages.get(m[1]) || []), m[2]]); n++; }
+      const packages = [];
+      for (let m; j < lines.length && ((m = lines[j].match(/^(?:import|using) ([\w.]+)\.([\w*]+);?\s*$/)) || !lines[j].trim()); j++) {
+        if (m) {
+          // Seuls des imports qui se suivent sont réunis : l'ordre du fichier reste lisible.
+          const last = packages[packages.length - 1];
+          if (last && last[0] === m[1]) last[1].push(m[2]);
+          else packages.push([m[1], [m[2]]]);
+          n++;
+        }
       }
       if (n >= 5) {
-        const list = [...packages].map(([p, c]) => c.length > 1 ? `${p}.{${c.join(',')}}` : `${p}.${c[0]}`).join(' ');
+        const list = packages.map(([p, c]) => c.length > 1 ? `${p}.{${c.join(',')}}` : `${p}.${c[0]}`).join(' ');
         blank(lines, i, j, `// [toksobre : ${n} imports] ${list}`);
       }
       i = Math.max(i, j - 1);
@@ -328,12 +401,12 @@ const extension = (file) => (path.basename(file).match(/\.([^.]+)$/) || [, path.
 function cleanFile(file, text, max) {
   const ext = extension(file);
   if (GENERATED.test(file)) return `${text.slice(0, 1500)}\n[toksobre : fichier généré de ${text.length} caractères, cherche dedans avec grep]`;
-  if (/^(?:json|geojson|har)$/.test(ext)) return CONFIG.test(file) || text.length < 4000 ? text : cleanJson(text) || text;
-  if (/^(?:jsonl|ndjson)$/.test(ext)) return cleanJsonLines(text) || cleanText(text);
-  if (/\.(?:log|out|txt|trace)(?:\.\d+)?$/.test(file)) return cleanText(text);
+  // Un fichier que l'agent peut modifier garde son texte exact en mode normal.
+  if (/^(?:json|geojson|har)$/.test(ext)) return !max || CONFIG.test(file) || text.length < 4000 ? text : cleanJson(text, true) || text;
+  if (/^(?:jsonl|ndjson)$/.test(ext)) return max ? cleanJsonLines(text) || cleanText(text) : text;
+  if (/\.(?:log|out|trace)(?:\.\d+)?$/.test(file) || (max && ext === 'txt')) return cleanText(text);
   if (!CODE(ext)) return shortenBlobs(text);
-  let code = /^(?:java|kt)$/.test(ext) ? cleanJava(text) : text;
-  code = cleanComments(code, ext, tokens(text) < 1000);
+  const code = cleanComments(/^(?:java|kt|cs)$/.test(ext) ? cleanJava(text) : text, ext, !max || tokens(text) < 1000);
   return shortenBlobs(max ? skeleton(code) : code);
 }
 
@@ -443,7 +516,7 @@ function groupMatches(text) {
 
 // Renvoie null si ce n'est pas une liste de chemins.
 function groupPaths(paths) {
-  if (paths.length < 15 || !paths.every((p) => /^[^\s:*?"<>|]+$/.test(p) && !p.endsWith('/')) || !paths.some((p) => p.includes('/'))) return null;
+  if (paths.length < 15 || !paths.every((p) => /^[^\s:*?"<>|{},]+$/.test(p) && !p.endsWith('/')) || !paths.some((p) => p.includes('/'))) return null;
   const dirs = new Map();
   for (const p of paths) {
     const i = p.lastIndexOf('/') + 1;
@@ -478,7 +551,7 @@ function cleanCommand(command, text, max) {
     return file ? cleanFile(file[2], text, max) : text;
   }
   const list = groupPaths(text.trim().split('\n'));
-  return list ? list.join('\n') : cleanOutput(text);
+  return list ? list.join('\n') : cleanOutput(text, max);
 }
 
 // ---------- Commandes en échec dans Claude Code ----------
@@ -488,10 +561,17 @@ function cleanCommand(command, text, max) {
 const BUILD = /^\s*(?:cd\s+\S+\s*&&\s*)?(?:\.[\\/])?(?:mvnw?|gradlew?|ant|npm|pnpm|yarn|npx|bun|pytest|python3?\s+-m\s+(?:pytest|unittest)|jest|vitest|tsc|eslint|cargo|go\s+(?:test|build|vet)|dotnet|make|docker)\b/;
 const FAILED = /\n?\[toksobre-echec\]\n?/;
 
+// Le mode auto peut refuser une commande modifiée par un hook. Si une commande marquée n'aboutit pas,
+// toksobre n'en modifie plus aucune dans ce mode, jusqu'à la prochaine installation.
+const AUTO = () => path.join(DIR, 'mode-auto');
+
+function autoAllowed() {
+  try { return !fs.existsSync(AUTO()); } catch { return false; }
+}
+
 function markFailure(input, mode) {
   const c = input.command || '';
-  // En mode auto, une commande modifiée peut être refusée.
-  if (mode === 'auto' || input.run_in_background || !BUILD.test(c) || /\n|<<|\|\||#|&\s*$|\\$/.test(c)) return null;
+  if ((mode === 'auto' && !autoAllowed()) || input.run_in_background || !BUILD.test(c) || /\n|<<|\|\||#|&\s*$|\\$/.test(c)) return null;
   return { ...input, command: `${c.trim().replace(/;$/, '')} || echo "[toksobre-echec]"` };
 }
 
@@ -501,6 +581,24 @@ const restoreFailure = (s) => FAILED.test(s) ? `[La commande a échoué]\n${s.re
 
 const worthIt = (before, after) => tokens(before) - tokens(after) >= Math.max(MIN_GAIN, tokens(before) * 0.1);
 
+// Au-delà de 50 000 caractères, Claude Code range le résultat MCP dans un fichier que l'agent doit relire
+// morceau par morceau. S'il tient une fois réduit, il est donné directement : autant d'étapes évitées.
+const MCP_LIMIT = 45000;
+
+function largeMcp(message, file, done) {
+  if (!fs.existsSync(file) || fs.statSync(file).size > MAX_UNZIPPED) return null;
+  let full = fs.readFileSync(file, 'utf8');
+  try {
+    // Le fichier contient parfois les blocs MCP plutôt que leur texte.
+    const blocks = JSON.parse(full);
+    if (Array.isArray(blocks) && blocks.every((b) => b && b.type === 'text' && typeof b.text === 'string')) full = blocks.map((b) => b.text).join('\n');
+  } catch { /* texte simple */ }
+  const short = [false, true].map((max) => cleanOutput(full, max)).find((t) => t.length <= MCP_LIMIT);
+  if (!short) return null;
+  const text = `${short}\n[toksobre : résultat complet réduit de ${full.length} à ${short.length} caractères, original dans ${file}]`;
+  return done(text, text, text); // pas compté comme un gain : l'agent n'aurait lu qu'une partie du fichier
+}
+
 // Renvoie { response, before, after } ou null s'il n'y a rien à gagner.
 // keep(texte) range l'original et renvoie son chemin.
 function shorten(tool, input, res, keep = () => 'x'.repeat(50), max = false) {
@@ -509,7 +607,7 @@ function shorten(tool, input, res, keep = () => 'x'.repeat(50), max = false) {
 
   const withOriginal = (before, after) => `${after}\n[toksobre : raccourci, original dans ${keep(before)}]`;
 
-  if (tool === 'Bash') {
+  if (tool === 'Bash' || tool === 'PowerShell') {
     if (typeof res === 'string') {
       const after = cleanCommand(command, res, max);
       if (!worthIt(res, after)) return null;
@@ -570,13 +668,23 @@ function shorten(tool, input, res, keep = () => 'x'.repeat(50), max = false) {
   }
 
   if (/^mcp__/.test(tool)) {
+    // Un fichier lu par MCP peut être modifié ensuite : il reste exact.
+    const name = tool.split('__').pop();
+    if (/read|file|source|content/i.test(name) && !/list|search|find|tree/i.test(name) && Object.keys(input || {}).some((k) => /path|file|uri/i.test(k))) return null;
+    const saved = typeof res === 'string' && res.match(/^Error: result \([\s\S]{1,80}? characters[\s\S]*?Output has been saved to (.+?\.(?:txt|json))\.?\s/);
+    if (saved) return largeMcp(res, saved[1], done);
     const blocks = Array.isArray(res) ? res : res && Array.isArray(res.content) ? res.content : typeof res === 'string' ? [{ type: 'text', text: res }] : null;
-    if (!blocks || !blocks.length || !blocks.every((b) => b.type === 'text' && typeof b.text === 'string')) return null;
-    const before = blocks.map((b) => b.text).join('\n');
-    const after = blocks.map((b) => cleanOutput(b.text)).join('\n');
+    if (!blocks || !blocks.some((b) => b.type === 'text' && typeof b.text === 'string')) return null;
+    const isText = (b) => b.type === 'text' && typeof b.text === 'string';
+    const before = blocks.filter(isText).map((b) => b.text).join('\n');
+    // Images et liens passent tels quels, à leur place.
+    const clean = (t) => (groupPaths(t.trim().split('\n')) || [cleanOutput(t, max)]).join('\n');
+    const cleaned = blocks.map((b) => isText(b) ? { ...b, text: clean(b.text) } : b);
+    const after = cleaned.filter(isText).map((b) => b.text).join('\n');
     if (!worthIt(before, after)) return null;
-    const text = withOriginal(before, after);
-    return done(before, text, typeof res === 'string' ? text : [{ type: 'text', text }]);
+    const note = `[toksobre : raccourci, original dans ${keep(before)}]`;
+    if (typeof res === 'string') return done(before, `${after}\n${note}`, `${after}\n${note}`);
+    return done(before, `${after}\n${note}`, [...cleaned, { type: 'text', text: note }]);
   }
   return null;
 }
@@ -644,20 +752,26 @@ function hook(input, agent) {
       });
     }
     const updatedInput = input.tool_name === 'Bash' && markFailure(input.tool_input || {}, input.permission_mode);
+    if (updatedInput && input.permission_mode === 'auto') {
+      fs.mkdirSync(DIR, { recursive: true, mode: 0o700 });
+      fs.writeFileSync(AUTO(), 'commande en cours');
+    }
     return updatedInput && specific({ updatedInput });
   }
   if (event !== 'PostToolUse') return null;
+  if (input.permission_mode === 'auto' && /\[toksobre-echec\]"$/.test((input.tool_input || {}).command || '')) fs.rmSync(AUTO(), { force: true });
   const r = shorten(input.tool_name, input.tool_input, input.tool_response, saveOriginal, options().max);
   if (!r) return null;
   if (r.after < r.before) {
     fs.mkdirSync(DIR, { recursive: true, mode: 0o700 });
     fs.appendFileSync(path.join(DIR, 'log.jsonl'),
-      JSON.stringify({ t: new Date().toISOString(), agent, tool: input.tool_name, before: r.before, after: r.after }) + '\n', { mode: 0o600 });
+      JSON.stringify({ t: new Date().toISOString(), agent, cwd: input.cwd, tool: input.tool_name, before: r.before, after: r.after }) + '\n', { mode: 0o600 });
   }
   if (agent === 'codex') {
     const x = r.response;
     // Codex ne donne pas le code de sortie aux hooks, et son en-tête disparaît quand on remplace la sortie.
-    return { decision: 'block', reason: typeof x === 'string' ? `${x}\n[code de sortie non transmis]` : x[0].text };
+    if (Array.isArray(x) && !x.every((b) => b.type === 'text')) return null; // Codex perdrait les images
+    return { decision: 'block', reason: typeof x === 'string' ? `${x}\n[code de sortie non transmis]` : x.map((b) => b.text).join('\n') };
   }
   return specific({ updatedToolOutput: r.response });
 }
@@ -701,7 +815,7 @@ function withHooks(config, agent) {
   const add = (event, matcher) => {
     hooks[event] = [...(hooks[event] || []), { ...(matcher && { matcher }), hooks: [h] }];
   };
-  add('PostToolUse', agent === 'claude' ? 'Bash|Read|Grep|Glob|mcp__.*' : 'Bash|mcp__.*');
+  add('PostToolUse', agent === 'claude' ? 'Bash|PowerShell|Read|Grep|Glob|mcp__.*' : 'Bash|mcp__.*');
   add('UserPromptSubmit');
   if (agent === 'claude') add('PreToolUse', 'Bash|Write|Edit|MultiEdit');
   add('SessionStart');
@@ -714,6 +828,7 @@ function configure(install, flags = []) {
   if (install) {
     fs.mkdirSync(DIR, { recursive: true, mode: 0o700 });
     fs.writeFileSync(path.join(DIR, 'options.json'), JSON.stringify(opts));
+    fs.rmSync(AUTO(), { force: true });
     if (path.resolve(__filename) !== path.resolve(SCRIPT)) fs.copyFileSync(__filename, SCRIPT);
   }
   for (const t of TARGETS) {
@@ -742,14 +857,18 @@ function configure(install, flags = []) {
 const nb = (n) => Math.round(n).toLocaleString('fr-FR').replace(/\s/g, ' ');
 const pct = (a, b) => (b ? Math.round((100 * a) / b) : 0) + ' %';
 
-function stats() {
+// Claude Code nomme ses dossiers ainsi : C:\src\mon_projet → C--src-mon-projet.
+const slug = (p) => String(p || '').replace(/[^A-Za-z0-9]/g, '-').toLowerCase();
+
+function stats(project) {
   const file = path.join(DIR, 'log.jsonl');
-  if (!fs.existsSync(file)) return console.log("Rien d'enregistré pour l'instant.");
-  const rows = fs.readFileSync(file, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  const rows = (fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim().split('\n') : [])
+    .map((l) => JSON.parse(l)).filter((r) => !project || slug(r.cwd).includes(slug(project)));
+  if (!rows.length) return console.log("Rien d'enregistré pour l'instant" + (project ? ` pour « ${project} » (les projets sont notés depuis la version 0.4.0).` : '.'));
   const before = rows.reduce((s, r) => s + r.before, 0);
   const after = rows.reduce((s, r) => s + r.after, 0);
   console.log(`${nb(rows.length)} sorties raccourcies depuis le ${rows[0].t.slice(0, 10)}`);
-  console.log(`${nb(before)} → ${nb(after)} tokens (−${pct(before - after, before)}, estimation)`);
+  console.log(`${nb(before)} → ${nb(after)} tokens (−${pct(before - after, before)} sur ces sorties, estimation)`);
 }
 
 function* jsonlFiles(dir) {
@@ -794,49 +913,136 @@ function gainOf(call, e, max) {
   return r ? { n: r.before, gain: Math.max(0, r.before - r.after) } : { gain: 0 };
 }
 
-async function audit(max) {
+async function audit(max, project) {
   const tools = {};
-  let sessions = 0, total = 0, saved = 0;
+  const groups = {}; // par session si un projet est demandé, sinon par projet
+  const used = { input: 0, cached: 0, output: 0 };
+  let total = 0, saved = 0;
   for (const dir of [path.join(CLAUDE, 'projects'), path.join(CODEX, 'sessions')]) {
     for (const file of jsonlFiles(dir)) {
-      sessions++;
+      const codex = dir.startsWith(CODEX);
+      const parts = path.relative(dir, file).split(path.sep);
+      let name = codex ? '' : parts[0];
+      if (project && !codex && !slug(name).includes(slug(project))) continue;
+      const session = codex ? path.basename(file, '.jsonl').slice(-36) : parts[1].replace('.jsonl', '');
+      let group = null;
       const calls = {};
+      const usage = new Map();
       for await (const line of readline.createInterface({ input: fs.createReadStream(file), crlfDelay: Infinity })) {
-        let list;
-        try { list = events(JSON.parse(line)); } catch { continue; }
+        let o, list;
+        try { o = JSON.parse(line); list = events(o); } catch { continue; }
+        if (!name) name = (o.payload && o.payload.cwd) || 'codex';
+        if (project && !slug(name).includes(slug(project))) break;
+        group = groups[project ? session : name] || (groups[project ? session : name] = { n: 0, gain: 0, sessions: new Set(), last: '' });
+        group.sessions.add(session);
+        if (o.timestamp > group.last) group.last = o.timestamp;
+        // Un même message est écrit sur plusieurs lignes, avec le même compteur.
+        if (o.message && o.message.usage) usage.set(o.message.id, o.message.usage);
         for (const e of list) {
           if (e.tool) calls[e.id] = e;
           const call = !e.tool && calls[e.id];
           const { n = tokens(e.tool ? JSON.stringify(e.input) : e.text || ''), gain } = call ? gainOf(call, e, max) : {};
           total += n;
+          group.n += n;
           if (!call) continue;
           delete calls[e.id];
           const t = tools[call.tool] || (tools[call.tool] = { n: 0, gain: 0 });
           t.n += n;
           t.gain += gain;
+          group.gain += gain;
           saved += gain;
         }
       }
+      for (const u of usage.values()) {
+        used.input += (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0);
+        used.cached += u.cache_read_input_tokens || 0;
+        used.output += u.output_tokens || 0;
+      }
     }
   }
-  if (!total) return console.log('Aucun historique Claude Code ou Codex trouvé.');
-  console.log(`${nb(sessions)} sessions analysées, ${nb(total)} tokens de conversation (estimation)\n`);
-  console.log(`  ${'Sorties de'.padEnd(28)} ${'tokens'.padStart(12)}  ${'évitables'.padStart(12)}`);
-  for (const [name, t] of Object.entries(tools).sort((a, b) => b[1].n - a[1].n).slice(0, 8)) {
-    console.log(`  ${name.slice(0, 28).padEnd(28)} ${nb(t.n).padStart(12)}  ${nb(t.gain).padStart(12)}  −${pct(t.gain, t.n)}`);
+  if (!total) return console.log(project ? `Aucune session trouvée pour « ${project} ». Lance « audit » seul pour voir la liste des projets.` : 'Aucun historique Claude Code ou Codex trouvé.');
+  const all = Object.entries(groups);
+  const sessions = all.reduce((s, [, g]) => s + g.sessions.size, 0);
+  const row = (label, g) => console.log(`  ${label.padEnd(36)} ${nb(g.n).padStart(12)}  ${nb(g.gain).padStart(12)}  −${pct(g.gain, g.n)}`);
+  const head = (label) => console.log(`\n  ${label.padEnd(36)} ${'tokens'.padStart(12)}  ${'évitables'.padStart(12)}`);
+
+  console.log(`${nb(sessions)} sessions analysées, ${nb(total)} tokens de conversation (estimation)`);
+  head(project ? 'Sessions (les plus lourdes)' : 'Projets (les plus lourds)');
+  for (const [key, g] of all.sort((a, b) => b[1].n - a[1].n).slice(0, 10)) {
+    row(project ? `${g.last.slice(0, 16).replace('T', ' ')}  ${key.slice(0, 8)}` : key.slice(-36), g);
   }
-  console.log(`\nAvec toksobre : −${nb(saved)} tokens, soit ${pct(saved, total)} de toute la conversation.`);
-  console.log('Hors instructions internes de l\'agent et réflexion du modèle, qui ne sont pas dans ce calcul.');
+  head('Sorties de');
+  for (const [name, t] of Object.entries(tools).sort((a, b) => b[1].n - a[1].n).slice(0, 8)) row(name.slice(0, 36), t);
+  console.log(`\nAvec toksobre${max ? ' --max' : ''} : −${nb(saved)} tokens, soit ${pct(saved, total)} de toute la conversation.`);
+  if (used.output) {
+    console.log(`\nCompteurs réels de Claude Code : ${nb(used.input)} tokens d'entrée, ${nb(used.cached)} relus en cache, ${nb(used.output)} en sortie.`);
+    console.log('Ils sont plus élevés : la conversation est relue à chaque étape, avec les instructions internes.');
+  }
+}
+
+// Ce que coûtent les serveurs MCP, lesquels ne servent pas, et les réglages qui aident.
+async function advise(project) {
+  const servers = {};
+  let calls = 0, first = '';
+  for (const file of jsonlFiles(path.join(CLAUDE, 'projects'))) {
+    if (project && !slug(path.relative(path.join(CLAUDE, 'projects'), file).split(path.sep)[0]).includes(slug(project))) continue;
+    const open = {};
+    for await (const line of readline.createInterface({ input: fs.createReadStream(file), crlfDelay: Infinity })) {
+      let o, list;
+      try { o = JSON.parse(line); list = events(o); } catch { continue; }
+      if (o.timestamp && (!first || o.timestamp < first)) first = o.timestamp;
+      for (const e of list) {
+        if (/^mcp__/.test(e.tool || '')) { open[e.id] = e; continue; }
+        const call = !e.tool && open[e.id];
+        if (!call) continue;
+        delete open[e.id];
+        const [, server, ...tool] = call.tool.split('__');
+        const s = servers[server] || (servers[server] = {});
+        const t = s[tool.join('__')] || (s[tool.join('__')] = { n: 0, tokens: 0, gain: 0 });
+        const r = gainOf(call, e);
+        t.n++;
+        t.tokens += r.n || tokens(e.text || '');
+        t.gain += r.gain;
+        calls++;
+      }
+    }
+  }
+  const rows = Object.entries(servers).flatMap(([s, tools]) => Object.entries(tools).map(([t, v]) => ({ name: `${s} / ${t}`, ...v })));
+  console.log(calls ? `${nb(calls)} appels MCP depuis le ${first.slice(0, 10)}\n` : 'Aucun appel MCP dans cet historique.');
+  if (calls) console.log(`  ${'Serveur / outil'.padEnd(44)} ${'appels'.padStart(7)} ${'tokens'.padStart(11)} ${'par appel'.padStart(10)} ${'évitables'.padStart(10)}`);
+  for (const r of rows.sort((a, b) => b.tokens - a.tokens).slice(0, 15)) {
+    console.log(`  ${r.name.slice(0, 44).padEnd(44)} ${nb(r.n).padStart(7)} ${nb(r.tokens).padStart(11)} ${nb(r.tokens / r.n).padStart(10)} ${nb(r.gain).padStart(10)}`);
+  }
+
+  const readJson = (f) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return {}; } };
+  const main = readJson(process.env.CLAUDE_CONFIG_DIR ? path.join(CLAUDE, '.claude.json') : path.join(HOME, '.claude.json'));
+  const configured = new Set([...Object.keys(main.mcpServers || {}), ...Object.keys(readJson('.mcp.json').mcpServers || {})]);
+  for (const [dir, p] of Object.entries(main.projects || {})) {
+    if (!project || slug(dir).includes(slug(project))) Object.keys(p.mcpServers || {}).forEach((n) => configured.add(n));
+  }
+  const used = new Set(Object.keys(servers).map(slug));
+  const unused = [...configured].filter((n) => !used.has(slug(n)));
+  const tips = [];
+  if (unused.length) tips.push(`Serveurs MCP configurés mais jamais appelés ici : ${unused.join(', ')}. Désactive-les avec /mcp.`);
+  const heavy = rows.filter((r) => r.tokens / r.n > 5000);
+  if (heavy.length) tips.push(`Outils MCP très bavards : ${heavy.slice(0, 5).map((r) => r.name).join(', ')}. Demande à Claude de filtrer ou de limiter le nombre de résultats.`);
+  for (const f of ['CLAUDE.md', path.join(CLAUDE, 'CLAUDE.md')]) {
+    const n = fs.existsSync(f) ? fs.readFileSync(f, 'utf8').split('\n').length : 0;
+    if (n > 200) tips.push(`${f} fait ${n} lignes et il est chargé à chaque session. Vise moins de 200 lignes, le reste dans des skills.`);
+  }
+  if (fs.existsSync('pom.xml') || fs.existsSync('build.gradle')) tips.push('Projet Java : un plugin « code intelligence » (/plugin) permet à Claude de trouver une méthode sans lire plusieurs fichiers.');
+  console.log(tips.length ? `\nConseils\n${tips.map((t) => `  • ${t}`).join('\n')}` : '\nRien à signaler dans la configuration.');
 }
 
 const HELP = `toksobre : moins de tokens inutiles dans Claude Code et Codex
 
-  toksobre audit       analyse ton historique, sans rien modifier
+  toksobre audit [PROJET] [--max]   analyse ton historique, sans rien modifier
   toksobre install     active le nettoyage et le coach
-                       --max    masque le corps des longues fonctions dans les gros fichiers
+                       --max    réduit plus (commentaires, longues fonctions, JSON en tableau), moins sûr
                        --court  demande des réponses plus concises
   toksobre lire FICHIER   affiche le texte d'un docx, xlsx, pptx, odt ou pdf
-  toksobre stats       affiche les tokens évités
+  toksobre stats [PROJET]   affiche les tokens évités
+  toksobre conseils [PROJET]   montre ce que coûtent les MCP et quoi régler
   toksobre uninstall   retire tout des configurations`;
 
 if (require.main === module) {
@@ -844,10 +1050,11 @@ if (require.main === module) {
   if (cmd === 'hook') runHook(arg);
   else if (cmd === 'install') configure(true, [arg, ...rest]);
   else if (cmd === 'uninstall') configure(false);
-  else if (cmd === 'stats') stats();
-  else if (cmd === 'audit') audit(arg === '--max');
+  else if (cmd === 'stats') stats(arg);
+  else if (cmd === 'audit') audit([arg, ...rest].includes('--max'), [arg, ...rest].find((a) => a && !a.startsWith('--')));
+  else if (cmd === 'conseils') advise(arg);
   else if (cmd === 'lire') readDocument(arg);
   else console.log(HELP);
 }
 
-module.exports = { cleanText, cleanJson, cleanJava, cleanComments, skeleton, cleanFile, officeText, cleanCommand, cleanMarkup, groupLog, groupPaths, markFailure, shorten, coach, hook, events, withHooks, withoutHooks };
+module.exports = { cleanText, cleanJson, compact, cleanJava, cleanComments, skeleton, cleanFile, officeText, cleanCommand, cleanMarkup, groupLog, groupPaths, markFailure, shorten, coach, hook, events, withHooks, withoutHooks };
