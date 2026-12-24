@@ -9,7 +9,7 @@
 - Mode normal plus sûr : commentaires, JSON et txt restent exacts. Leur réduction passe dans `--max`.
 - Les longs paragraphes ne sont plus coupés.
 
-## 0.4.0 (sans tag)
+## 0.4.0 (sans branche dédiée)
 
 - `audit` et `stats` par projet, avec le détail par session.
 - Compteurs réels de Claude Code.

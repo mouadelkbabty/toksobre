@@ -135,16 +135,16 @@ L'installation ajoute des hooks dans `~/.claude/settings.json` et `~/.codex/hook
 
 ## Branches et versions
 
-| Branche ou tag | Pour qui |
+| Branche | Pour qui |
 |---|---|
 | `main` | tout le monde : la dernière version stable |
 | `dev` | essayer les nouveautés avant tout le monde, avec plus de risques de bugs |
-| `v0.5.0`, `v0.3.0`… | rester sur une version précise |
+| `version/0.5.0`, `version/0.3.0`… | rester sur une version précise |
 
 ```bash
-git switch dev          # essayer les nouveautés
-git switch main         # revenir à la version stable
-git checkout v0.5.0     # une version précise
+git switch dev             # essayer les nouveautés
+git switch main            # revenir à la version stable
+git switch version/0.5.0   # une version précise
 node toksobre.js install   # à relancer après chaque changement
 ```
 
