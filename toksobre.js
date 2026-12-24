@@ -20,8 +20,8 @@ const tokens = (s) => Math.ceil(s.length / 4);
 
 // ---------- Texte : logs, builds, tests, stack traces ----------
 
-const ALERT = /error|warn|fail|exception|fatal|critical|severe|timeout|timed out|denied|refused|erreur|échec|refus|caused by/i;
-const STAMP = /^\s*\[?(?:\d{4}[-/]\d\d[-/]\d\d[T ]\d\d:\d\d(?::\d\d)?|\d\d:\d\d:\d\d|[A-Z][a-z]{2} +\d+ \d\d:\d\d:\d\d)(?:[.,]\d+)?(?:Z|[+-]\d\d:?\d\d)?\]?/;
+const ALERT = /error|warn|fail|exception|fatal|critical|severe|timeout|timed out|denied|refused|invalid|unable|cannot|could ?n.t|illegal|erreur|échec|refus|caused by/i;
+const STAMP = /^\s*\[?(?:\d{2,4}[-/]\d\d[-/]\d\d[T ]\d\d:\d\d(?::\d\d)?|\d{6} \d{6}|\d\d:\d\d:\d\d|(?:[A-Z][a-z]{2} )?[A-Z][a-z]{2} +\d+ \d\d:\d\d:\d\d(?: \d{4})?)(?:[.,]\d+)?(?:Z|[+-]\d\d:?\d\d)?\]?/;
 const QUIET = /\b(?:INFO|DEBUG|TRACE)\b|"(?:level|severity)" ?: ?"(?:info|debug|trace)"/i;
 const ACCESS = /^\S+ \S+ \S+ \[[^\]]+\] "[A-Z]+ [^"]*" [23]\d\d /; // nginx, Apache, Tomcat : 2xx et 3xx
 const FRAME = /^\s*at (?:[\w.@$]+\/+)*(?:org\.(?:springframework|apache|hibernate|junit|eclipse|jboss|gradle|codehaus|mockito|postgresql|slf4j)|java|javax|jakarta|jdk|sun|com\.(?:sun|zaxxer|fasterxml|microsoft|mysql|google\.common|intellij)|ch\.qos|io\.(?:netty|micrometer|undertow|nats)|net\.(?:bytebuddy|sf)|kotlin|kotlinx|scala|reactor|System|Microsoft)\.|^\s*at .*(?:node:internal|node_modules[\\/])/;
@@ -105,11 +105,39 @@ function shortenLines(s) {
   return s.split('\n').map((l) => l.length > 3000 ? `${l.slice(0, 800)} [… ${l.length - 1000} caractères] ${l.slice(-200)}` : l).join('\n');
 }
 
+// Vrai journal : une entrée par type de message, dans l'ordre d'apparition.
+// Les alertes gardent trois exemples. Une entrée comprend ses lignes de suite (stack trace).
+function groupLog(lines) {
+  // Sans niveau de log, seuls les formats syslog et Apache sont sûrs : une date en tête peut être une donnée.
+  const isEntry = (l) => STAMP.test(l) && (/\b(?:TRACE|DEBUG|INFO|NOTICE|WARN(?:ING)?|ERROR|FATAL|SEVERE)\b/i.test(l) || /^\[?(?:[A-Z][a-z]{2} )?[A-Z][a-z]{2} +\d+ \d\d:/.test(l));
+  if (lines.length < 20 || lines.filter(isEntry).length < lines.length * 0.3) return lines;
+  const entries = [];
+  for (const l of lines) {
+    if (isEntry(l) || !entries.length) entries.push([l]);
+    else entries[entries.length - 1].push(l);
+  }
+  const groups = new Map();
+  for (const e of entries) {
+    const key = template(e.join('\n').replace(STAMP, ''));
+    groups.set(key, [...(groups.get(key) || []), e]);
+  }
+  const hidden = new Set();
+  const notes = new Map();
+  for (const g of groups.values()) {
+    const shown = ALERT.test(g[0].join('\n')) ? 3 : 1;
+    if (g.length < shown + 3) continue;
+    g.slice(shown).forEach((e) => hidden.add(e));
+    const last = (g[g.length - 1][0].match(STAMP) || [''])[0].trim();
+    notes.set(g[shown - 1], ` [×${g.length} similaires${last && `, dernière ${last}`}]`);
+  }
+  return entries.filter((e) => !hidden.has(e)).flatMap((e) => notes.has(e) ? [e[0] + notes.get(e), ...e.slice(1)] : e);
+}
+
 function cleanText(text) {
-  const lines = dropPassedTests(dedupeTraces(shortenBlobs(text)
+  const lines = groupLog(dropPassedTests(dedupeTraces(shortenBlobs(text)
     .replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '')
     .split('\n')
-    .map((l) => l.replace(/\r+$/, '').replace(/^[\s\S]*\r/, '').trimEnd())));
+    .map((l) => l.replace(/\r+$/, '').replace(/^[\s\S]*\r/, '').trimEnd()))));
   const kinds = [];
   for (const l of lines) kinds.push(kind(l, kinds[kinds.length - 1]));
   const out = [];
@@ -424,6 +452,11 @@ function groupPaths(paths) {
   return [...dirs].map(([d, files]) => files.length > 1 ? `${d}{${files.join(',')}}` : d + files[0]);
 }
 
+// Empreinte courte, auteur et date sur une ligne. Le message et le diff ne changent pas.
+const cleanGitLog = (text) => text.replace(/^commit ([0-9a-f]{10})[0-9a-f]{30}(.*)\n(?:Merge: .*\n)?Author: +(.*?) <[^>\n]*>\nDate: +(.*)$/gm, 'commit $1$2 $3, $4');
+
+const cleanGitStatus = (text) => text.replace(/^\s*\(use "git .*\n/gm, '');
+
 function cleanDiff(text) {
   return text.split(/^(?=diff --git )/m).map((part) => {
     const file = (part.match(/^diff --git a\/(\S+)/) || [])[1];
@@ -436,7 +469,8 @@ const isLogFile = (c) => /\.(?:log|out)\b/.test(c);
 
 function cleanCommand(command, text, max) {
   const parts = command.split(/&&|\|\||;|\n/).filter((c) => c.trim() && !/^\s*cd\s/.test(c));
-  if (parts.some((c) => /^\s*git\s+(?:-\S+\s+)*(?:diff|show|log)\b/.test(c))) return cleanDiff(text);
+  if (parts.some((c) => /^\s*git\s+(?:-\S+\s+)*(?:diff|show|log)\b/.test(c))) return cleanDiff(cleanGitLog(text));
+  if (parts.some((c) => /^\s*git\s+(?:-\S+\s+)*status\b/.test(c))) return cleanGitStatus(text);
   if (parts.some((c) => /^\s*(?:grep|rg|git\s+grep)\b/.test(c))) return groupMatches(text);
   // Du code lu par une commande doit rester exact, sinon l'agent rate ses modifications.
   if (parts.some((c) => READS.test(c) && !isLogFile(c))) {
@@ -485,7 +519,8 @@ function shorten(tool, input, res, keep = () => 'x'.repeat(50), max = false) {
     if (!res || typeof res.stdout !== 'string' || res.isImage) return null;
     if (res.persistedOutputPath) {
       // Très grosse sortie : Claude Code n'en montre que le début. On montre plutôt tout le contenu utile.
-      if (res.persistedOutputSize > MAX_UNZIPPED) return null;
+      // Claude Code efface ces fichiers au bout d'un moment : l'audit peut ne plus les trouver.
+      if (res.persistedOutputSize > MAX_UNZIPPED || !fs.existsSync(res.persistedOutputPath)) return null;
       const full = restoreFailure(fs.readFileSync(res.persistedOutputPath, 'utf8'));
       const short = cleanCommand(command, full, max);
       if (short.length > 12000 || !worthIt(full, short)) return null;
@@ -753,8 +788,10 @@ function events(o) {
 function gainOf(call, e, max) {
   // Un build en échec sera traité comme une sortie normale une fois toksobre installé.
   const res = e.failed && call.tool === 'Bash' && markFailure(call.input) ? e.text : e.res;
-  const r = res && shorten(call.tool, call.input, res, undefined, max);
-  return r ? Math.max(0, r.before - r.after) : 0;
+  // Le texte de l'historique ne contient pas les pages d'un PDF : r.before est alors plus juste.
+  let r = null;
+  try { r = res && shorten(call.tool, call.input, res, undefined, max); } catch { /* entrée illisible : comptée sans gain */ }
+  return r ? { n: r.before, gain: Math.max(0, r.before - r.after) } : { gain: 0 };
 }
 
 async function audit(max) {
@@ -770,11 +807,10 @@ async function audit(max) {
         for (const e of list) {
           if (e.tool) calls[e.id] = e;
           const call = !e.tool && calls[e.id];
-          const n = tokens(e.tool ? JSON.stringify(e.input) : e.text || '');
+          const { n = tokens(e.tool ? JSON.stringify(e.input) : e.text || ''), gain } = call ? gainOf(call, e, max) : {};
           total += n;
           if (!call) continue;
           delete calls[e.id];
-          const gain = gainOf(call, e, max);
           const t = tools[call.tool] || (tools[call.tool] = { n: 0, gain: 0 });
           t.n += n;
           t.gain += gain;
@@ -814,4 +850,4 @@ if (require.main === module) {
   else console.log(HELP);
 }
 
-module.exports = { cleanText, cleanJson, cleanJava, cleanComments, skeleton, cleanFile, officeText, cleanCommand, cleanMarkup, groupPaths, markFailure, shorten, coach, hook, events, withHooks, withoutHooks };
+module.exports = { cleanText, cleanJson, cleanJava, cleanComments, skeleton, cleanFile, officeText, cleanCommand, cleanMarkup, groupLog, groupPaths, markFailure, shorten, coach, hook, events, withHooks, withoutHooks };
