@@ -1,0 +1,32 @@
+{
+  "name": "toksobre",
+  "version": "0.1.0",
+  "description": "Réduit les tokens inutiles dans Claude Code et Codex : commandes, code, JSON, logs, PDF et docx. 100 % local.",
+  "bin": {
+    "toksobre": "toksobre.js"
+  },
+  "files": [
+    "toksobre.js",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "claude-code",
+    "codex",
+    "tokens",
+    "hooks",
+    "llm"
+  ],
+  "author": "Mouad El Kbabty",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mouadelkbabty/toksobre.git"
+  }
+}
