@@ -18,6 +18,13 @@ const KEEP_DAYS = 7;
 // Estimation : environ 4 caractères par token.
 const tokens = (s) => Math.ceil(s.length / 4);
 
+// Plus lente mais plus juste, pour comparer deux écritures : mots, chiffres par 3, ponctuation.
+function weigh(s) {
+  let n = 0;
+  for (const m of s.match(/\p{L}+|\d{1,3}|\s{2,}|\n|[^\s\p{L}\d]+/gu) || []) n += /^\p{L}/u.test(m) ? 1 + Math.floor((m.length - 1) / 7) : /^[\s\d]/.test(m) ? 1 : Math.ceil(m.length / 2);
+  return n;
+}
+
 // ---------- Texte : logs, builds, tests, stack traces ----------
 
 const ALERT = /error|warn|fail|exception|fatal|critical|severe|timeout|timed out|denied|refused|invalid|unable|cannot|could ?n.t|illegal|erreur|échec|refus|caused by/i;
@@ -282,10 +289,34 @@ function plainCell(v) {
   try { JSON.parse(v); return false; } catch { return true; } // 12, true, null : guillemets gardés
 }
 
-function cell(c) {
+function cell(c, codes) {
   if (!c) return '';
-  if (c.sub && c.v.length) return c.v.map((row) => `(${row.map(cell).join(SEP)})`).join('');
+  if (c.sub && c.v.length) return c.v.map((row) => `(${row.map((x) => cell(x, codes)).join(SEP)})`).join('');
+  const code = codes && codes.get(JSON.stringify(c.v));
+  if (code) return code;
   return typeof c.v === 'string' && plainCell(c.v) ? c.v : JSON.stringify(c.v);
+}
+
+// Valeurs longues qui reviennent dans les cellules : écrites une fois, puis « ~1 ».
+function cellCodes(layouts, mark, first) {
+  const counts = new Map();
+  const visit = (c) => {
+    if (!c) return;
+    if (c.sub) { c.v.forEach((row) => row.forEach(visit)); return; }
+    const key = JSON.stringify(c.v);
+    if (key.length > 8) counts.set(key, (counts.get(key) || 0) + 1);
+  };
+  layouts.forEach((l) => l.cells.forEach((row) => row.forEach(visit)));
+  const codes = new Map();
+  const legend = [];
+  // Les plus rentables d'abord : elles ont les codes les plus courts.
+  const gains = [...counts].filter(([, n]) => n > 1).map(([key, n]) => { const w = weigh(key.replace(/^"|"$/g, '')); return [key, (n - 1) * w - 3 * n - 5]; });
+  for (const [key] of gains.filter(([, g]) => g > 0).sort((a, b) => b[1] - a[1])) {
+    const code = `${mark}${first + codes.size}`;
+    codes.set(key, code);
+    legend.push(`${code} = ${key}`);
+  }
+  return { codes, legend };
 }
 
 function headerOf(l, name = '') {
@@ -299,26 +330,33 @@ function headerOf(l, name = '') {
   ];
 }
 
-const TABLE_LEGEND = '[Tableau : une ligne par élément, cellules dans l\'ordre de l\'en-tête, vide = champ absent. communs : valeurs identiques partout. deduits : remplacer {colonne} par sa valeur. debuts : à remettre devant chaque valeur de la colonne. x[] : liste, un (…) par élément.]';
+// Le mode d'emploi ne cite que ce qui est utilisé.
+const tableLegend = (t) => `[Tableau : une ligne par élément, cellules dans l'ordre de l'en-tête, vide = champ absent${[
+  [/^(?:\S+ )?communs /m, 'communs = identique partout'], [/^(?:\S+ )?deduits /m, 'deduits = remplacer {colonne}'],
+  [/^(?:\S+ )?debuts /m, 'debuts = à remettre devant la valeur'], [/^\S+\[\] colonnes /m, 'x[] = liste de (…)'],
+].filter(([re]) => re.test(t)).map(([, note]) => ` ; ${note}`).join('')}]`;
 
 // Remplace chaque liste d'objets par « →T1 » et ajoute le tableau T1 à la suite. Renvoie null si rien à gagner.
-function tables(value) {
-  const parts = [];
+function tables(value, mark, first = 1) {
+  const layouts = [];
   const visit = (v) => {
     if (Array.isArray(v) && v.length >= 2 && v.every((o) => isObject(o) && Object.keys(o).length)) {
       const l = layout(v);
-      const text = l && [...headerOf(l), l.columns.join(SEP), ...l.cells.map((r) => r.map(cell).join(SEP))].join('\n');
-      if (text && text.length < JSON.stringify(v).length * 0.9) {
-        parts.push(`T${parts.length + 1} · ${v.length} lignes\n${text}`);
-        return `→T${parts.length}`;
+      const size = l && [...headerOf(l), l.columns.join(SEP), ...l.cells.map((r) => r.map((c) => cell(c)).join(SEP))].join('\n').length;
+      if (l && size < JSON.stringify(v).length * 0.9) {
+        layouts.push(l);
+        return `→T${layouts.length}`;
       }
     }
     if (Array.isArray(v)) return v.map(visit);
     return isObject(v) ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, visit(x)])) : v;
   };
   const root = visit(value);
-  if (!parts.length) return null;
-  return [TABLE_LEGEND, ...(root === '→T1' ? [] : [JSON.stringify(root)]), ...parts].join('\n');
+  if (!layouts.length) return null;
+  const { codes, legend } = mark ? cellCodes(layouts, mark, first) : { legend: [] };
+  const body = layouts.map((l, i) => [`T${i + 1} · ${l.cells.length} lignes`, ...headerOf(l), l.columns.join(SEP),
+    ...l.cells.map((r) => r.map((c) => cell(c, codes)).join(SEP))].join('\n')).join('\n');
+  return { legend, text: [tableLegend(body), ...(root === '→T1' ? [] : [JSON.stringify(root)]), body].join('\n') };
 }
 
 // Objet seul : un sous-objet déjà écrit est remplacé par son chemin, une URL par celle qui la contient.
@@ -408,12 +446,14 @@ function cleanJson(text, table) {
     if (JSON.stringify(value) !== min || RESERVED.test(min)) return shortenBlobs(min);
     const mark = ['~', '§', '¤', '¬'].find((c) => !min.includes(c));
     const p = mark ? phrases(value, mark) : { value, legend: [] };
-    const note = (lines) => lines.length ? `[Textes répétés, à remettre à la place de leur code]\n${lines.join('\n')}\n` : '';
+    const note = (lines) => lines.length ? `[Textes répétés, remplacés par leur code]\n${lines.join('\n')}\n` : '';
     const intro = note(p.legend);
     const h = mark ? hosts(p.value, mark, p.legend.length + 1) : { value: p.value, legend: [] };
     const legend = (v, text) => { const o = JSON.stringify(v); return RESERVED.test(o) ? `${o}\n${text}` : o; };
-    const forms = [min, intro + legend(compact(p.value), LEGEND), intro + legend(references(p.value), REF_LEGEND), note([...p.legend, ...h.legend]) + legend(references(h.value), REF_LEGEND), ...(table ? [intro + (tables(p.value) || JSON.stringify(p.value))] : [])];
-    return shortenBlobs(forms.sort((a, b) => a.length - b.length)[0]);
+    const forms = [min, intro + legend(compact(p.value), LEGEND), intro + legend(references(p.value), REF_LEGEND), note([...p.legend, ...h.legend]) + legend(references(h.value), REF_LEGEND), ];
+    const grid = table && tables(p.value, mark, p.legend.length + 1);
+    if (grid) forms.push(note([...p.legend, ...grid.legend]) + grid.text);
+    return shortenBlobs(forms.map((f) => [weigh(f), f]).sort((a, b) => a[0] - b[0])[0][1]);
   } catch { return null; }
 }
 
@@ -451,7 +491,7 @@ function cleanPlaywright(text) {
     let t = n.text;
     const pointer = t.includes(' [cursor=pointer]');
     // Conteneur sans nom ni action : seul son contenu compte.
-    if (/^(?:generic|rowgroup|table|cell|row|list|listitem|paragraph|group|strong|emphasis)(?: \[ref=\w+\])?$/.test(t) && kids.length && !url) {
+    if (/^(?:generic|rowgroup|table|cell|row|list|listitem|paragraph|group|strong|emphasis)(?: \[active\])?(?: \[ref=\w+\])?$/.test(t) && kids.length && !url) {
       if (kids.length === 1 || /^(?:generic|rowgroup|group)/.test(t)) return kids.forEach((k) => print(k, level));
     }
     // Nom d'une ligne ou d'une cellule déjà écrit par ses enfants.
@@ -471,8 +511,11 @@ function cleanPlaywright(text) {
 function cleanDevtools(text) {
   if ((text.match(/^\s*uid=\S+ /gm) || []).length < 20) return null;
   const origin = (text.match(/RootWebArea.*? url="(https?:\/\/[^/"]+)/) || [])[1];
+  const page = ((text.match(/RootWebArea.*? url="([^"#]+)/) || [])[1] || '').replace(origin, '');
+  const spaced = (t) => { try { return decodeURIComponent(t).replace(/_/g, ' '); } catch { return t; } };
   const parents = [];
   const lines = [];
+  let siblings = null; // textes simples qui se suivent au même niveau : une seule ligne
   for (const line of text.split('\n')) {
     const p = line.match(/^( *)uid=(\S+)(?: ([A-Za-z]\w*))?(?: ("(?:\\.|[^"\\])*"))?(.*)$/);
     if (!p) { lines.push(line); continue; }
@@ -481,10 +524,22 @@ function cleanDevtools(text) {
     const up = parents[parents.length - 1];
     parents.push({ depth: pad.length, name });
     if (role === 'StaticText' && name && up && up.name === name && !rest.trim()) continue;
-    const short = origin && role !== 'RootWebArea' ? rest.split(`url="${origin}/`).join('url="/') : rest;
+    let short = origin && role !== 'RootWebArea' ? rest.split(`url="${origin}/`).join('url="/') : rest;
+    if (page.length > 1) short = short.replace(`url="${page}#`, 'url="#');
+    const about = (short.match(/ description="((?:\\.|[^"\\])*)"/) || [])[1];
+    const target = (short.match(/ url="([^"]*)"/) || [])[1];
+    if (about) {
+      // Description déjà donnée par le nom ou par la fin de l'adresse, ou données codées pour une machine.
+      const same = about === name.slice(1, -1) || (target && spaced(target.split('/').pop()) === about);
+      if (same) short = short.replace(` description="${about}"`, '');
+      else if (about.length > 120 && !about.includes(' ')) short = short.replace(about, `${about.slice(0, 20)}… [+${about.length - 20} caractères]`);
+    }
+    const plain = role === 'StaticText' && !short.trim();
+    if (plain && siblings === pad.length) { lines[lines.length - 1] += ' ' + name; continue; }
+    siblings = plain ? pad.length : null;
     lines.push(' '.repeat(pad.length / 2) + (role === 'StaticText' ? name : `${uid} ${role}${name && ' ' + name}`) + short.replace(' url="', ' →"').trimEnd());
   }
-  return `${lines.join('\n')}\n[premier mot de chaque élément : uid ; texte seul sans uid ; → : url${origin ? ` ; adresses en / : ${origin}` : ''}]`;
+  return `${lines.join('\n')}\n[premier mot de chaque élément : uid ; texte seul sans uid ; → : url${origin ? ` ; adresses en / : ${origin} ; en # : cette page` : ''} ; descriptions identiques au nom ou à la fin de l'url non affichées]`;
 }
 
 const cleanPage = (text) => {
@@ -772,7 +827,8 @@ function groupPaths(paths) {
 }
 
 // Empreinte courte, auteur et date sur une ligne. Le message et le diff ne changent pas.
-const cleanGitLog = (text) => text.replace(/^commit ([0-9a-f]{10})[0-9a-f]{30}(.*)\n(?:Merge: .*\n)?Author: +(.*?) <[^>\n]*>\nDate: +(.*)$/gm, 'commit $1$2 $3, $4');
+const cleanGitLog = (text) => text.replace(/^commit ([0-9a-f]{10})[0-9a-f]{30}(.*)\n(?:Merge: .*\n)?Author: +(.*?) <[^>\n]*>\nDate: +(.*)$/gm, 'commit $1$2 $3, $4')
+  .replace(/^Commit: ([0-9a-f]{10})[0-9a-f]{30}\nAuthor: (.*)\nDate: (.*)\nMessage: /gm, 'commit $1 $2, $3\n');
 
 const cleanGitStatus = (text) => text.replace(/^\s*\(use "git .*\n/gm, '');
 
@@ -831,6 +887,44 @@ const worthIt = (before, after) => tokens(before) - tokens(after) >= Math.max(MI
 // morceau par morceau. S'il tient une fois réduit, il est donné directement : autant d'étapes évitées.
 const MCP_LIMIT = 45000;
 
+// items : nombre d'éléments gardés dans les listes internes ; le total est noté à côté.
+function cut(v, max, items, inner = false) {
+  if (typeof v === 'string') return v.length > max + 40 ? `${v.slice(0, max)}… [+${v.length - max} caractères]` : v;
+  if (Array.isArray(v)) return (inner ? v.slice(0, items) : v).map((x) => cut(x, max, items, true));
+  if (!isObject(v)) return v;
+  return Object.fromEntries(Object.entries(v).flatMap(([k, x]) => [[k, cut(x, max, items, inner)],
+    ...(inner && Array.isArray(x) && x.length > items ? [[`${k}_total`, x.length]] : [])]));
+}
+
+const howToRead = (file, example) => `pour lire une valeur en entier : node "${SCRIPT_PATH}" voir "${file.replace(/\\/g, '/')}" CHEMIN, par exemple ${example} ; premier élément = 0`;
+
+// Mode --max : dans une grosse liste, début des longs textes et sans les champs qui ne servent qu'à des programmes.
+const TECHNICAL = /^(?:node_id|gravatar_id|avatar_?urls?|_links|(?:.*_)?icon_?urls?)$/i;
+function lighten(text) {
+  let value;
+  try { value = JSON.parse(text); } catch { return null; }
+  if (tokens(text) < 3000) return null;
+  const removed = new Set();
+  let path = null;
+  const visit = (v, at, inList) => {
+    if (Array.isArray(v)) return v.map((x, i) => visit(x, [...at, i], v.length > 4 || inList));
+    if (isObject(v)) {
+      return Object.fromEntries(Object.entries(v).filter(([k, x]) => {
+        const drop = TECHNICAL.test(k) || (/url$/i.test(k) && typeof x === 'string' && /\{[/?]/.test(x));
+        if (drop) removed.add(k);
+        return !drop;
+      }).map(([k, x]) => [k, visit(x, [...at, k], inList)]));
+    }
+    if (!inList || typeof v !== 'string' || v.length < 500) return v;
+    path = path || at.join('.');
+    return cut(v, 300);
+  };
+  const light = visit(value, [], false);
+  if (!path && !removed.size) return null;
+  const note = [path && 'longs textes coupés', removed.size && `champs retirés : ${[...removed].join(', ')}`].filter(Boolean).join(' ; ');
+  return { text: JSON.stringify(light), note, path: path || '0' };
+}
+
 function largeMcp(file, done, table) {
   if (!fs.existsSync(file) || fs.statSync(file).size > MAX_UNZIPPED) return null;
   const full = savedText(file);
@@ -840,18 +934,10 @@ function largeMcp(file, done, table) {
     // Toujours trop gros : tous les éléments et leurs champs, avec le début des longs textes.
     let value;
     try { value = JSON.parse(full); } catch { return null; }
-    // items : nombre d'éléments gardés dans les listes internes ; le total est noté à côté.
-    const cut = (v, max, items, inner = false) => {
-      if (typeof v === 'string') return v.length > max + 40 ? `${v.slice(0, max)}… [+${v.length - max} caractères]` : v;
-      if (Array.isArray(v)) return (inner ? v.slice(0, items) : v).map((x) => cut(x, max, items, true));
-      if (!isObject(v)) return v;
-      return Object.fromEntries(Object.entries(v).flatMap(([k, x]) => [[k, cut(x, max, items, inner)],
-        ...(inner && Array.isArray(x) && x.length > items ? [[`${k}_total`, x.length]] : [])]));
-    };
     short = [[1000, Infinity], [400, Infinity], [150, Infinity], [150, 5], [100, 2]]
       .map(([max, items]) => cleanJson(JSON.stringify(cut(value, max, items)), table)).find((t) => t.length <= MCP_LIMIT);
     if (!short) return null;
-    note = `longs textes coupés${/_total/.test(short) ? ', longues listes internes limitées (x_total = nombre réel)' : ''} ; pour lire une valeur en entier : node "${SCRIPT_PATH}" voir "${file.replace(/\\/g, '/')}" CHEMIN, par exemple ${Array.isArray(value) ? '0.body' : 'items.0.body'} ; premier élément = 0`;
+    note = `longs textes coupés${/_total/.test(short) ? ', longues listes internes limitées (x_total = nombre réel)' : ''} ; ${howToRead(file, Array.isArray(value) ? '0.body' : 'items.0.body')}`;
   }
   const text = `${short}\n[toksobre : ${note}]`;
   return done(text, text, text); // pas compté comme un gain : l'agent n'aurait lu qu'une partie du fichier
@@ -957,15 +1043,97 @@ function shorten(tool, input, res, keep = () => 'x'.repeat(50), max = false, tab
     const isText = (b) => b.type === 'text' && typeof b.text === 'string';
     const before = blocks.filter(isText).map((b) => b.text).join('\n');
     // Images et liens passent tels quels, à leur place.
-    const clean = (t) => (groupPaths(t.trim().split('\n')) || [cleanPage(t) || cleanOutput(t, table)]).join('\n');
-    const cleaned = blocks.map((b) => isText(b) ? { ...b, text: clean(b.text) } : b);
+    const clean = (t) => (groupPaths(t.trim().split('\n')) || [cleanPage(t) || (/^commit [0-9a-f]{40}\n/im.test(t) ? cleanDiff(cleanGitLog(t)) : cleanOutput(t, table))]).join('\n');
+    const light = max && blocks.length === 1 && lighten(before);
+    const cleaned = blocks.map((b) => isText(b) ? { ...b, text: clean(light ? light.text : b.text) } : b);
     const after = cleaned.filter(isText).map((b) => b.text).join('\n');
     if (!worthIt(before, after)) return null;
-    const note = `[toksobre : raccourci, original dans ${keep(before)}]`;
+    const file = keep(before);
+    const note = `[toksobre : raccourci, original dans ${file}${light ? ` ; ${light.note} ; ${howToRead(file, light.path)}` : ''}]`;
     if (typeof res === 'string') return done(before, `${after}\n${note}`, `${after}\n${note}`);
     return done(before, `${after}\n${note}`, [...cleaned, { type: 'text', text: note }]);
   }
   return null;
+}
+
+// ---------- Résultats MCP répétés ----------
+
+// Lignes retirées (-) et ajoutées (+), sous la dernière ligne inchangée (@). null si trop différent.
+function changes(before, after) {
+  const a = before.split('\n');
+  const b = after.split('\n');
+  let start = 0, end = 0;
+  while (start < a.length && start < b.length && a[start] === b[start]) start++;
+  while (end < a.length - start && end < b.length - start && a[a.length - 1 - end] === b[b.length - 1 - end]) end++;
+  const n = a.length - end - start, m = b.length - end - start;
+  if ((n + 1) * (m + 1) > 1.2e7) return null;
+  // Plus longue suite de lignes communes.
+  const w = m + 1;
+  const common = new Uint16Array((n + 1) * w);
+  for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) {
+    common[i * w + j] = a[start + i] === b[start + j] ? common[(i + 1) * w + j + 1] + 1 : Math.max(common[(i + 1) * w + j], common[i * w + j + 1]);
+  }
+  const out = [];
+  let i = 0, j = 0, place = start ? a[start - 1].trim() : 'début', placed = false;
+  while (i < n || j < m) {
+    if (i < n && j < m && a[start + i] === b[start + j]) { place = a[start + i].trim(); placed = false; i++; j++; continue; }
+    if (!placed) { out.push(`@ ${place.length > 120 ? place.slice(0, 120) + '…' : place}`); placed = true; }
+    if (i < n && (j >= m || common[(i + 1) * w + j] >= common[i * w + j + 1])) out.push(`- ${a[start + i++].trim()}`);
+    else out.push(`+ ${b[start + j++]}`);
+  }
+  return out;
+}
+
+// Même outil rappelé (page revue après un clic, même requête) : seulement ce qui a changé.
+// Le résultat complet doit être récent, car Claude Code peut effacer les anciens de la conversation.
+const MAX_CALLS = 6;
+const MAX_MINUTES = 10;
+const seenFile = (input) => path.join(DIR, 'vus', crypto.createHash('sha256').update(`${input.session_id}|${input.agent_id || ''}`).digest('hex').slice(0, 16) + '.json');
+
+function forgetSeen(input) {
+  const dir = path.join(DIR, 'vus');
+  if (!fs.existsSync(dir)) return;
+  fs.rmSync(seenFile(input), { force: true });
+  for (const f of fs.readdirSync(dir)) if (fs.statSync(path.join(dir, f)).mtimeMs < Date.now() - 864e5) fs.rmSync(path.join(dir, f), { force: true });
+}
+
+function repeated(input, r) {
+  const file = seenFile(input);
+  let seen = { calls: 0, results: {} };
+  try { seen = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { /* premier appel */ }
+  seen.calls++;
+  const save = () => {
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(file, JSON.stringify(seen), { mode: 0o600 });
+  };
+  const raw = input.tool_response;
+  const blocks = typeof raw === 'string' ? [{ type: 'text', text: raw }] : Array.isArray(raw) ? raw : [];
+  if (!/^mcp__/.test(input.tool_name) || !blocks.length || !blocks.every((b) => b.type === 'text') || (typeof raw === 'string' && /^Error/.test(raw))) {
+    if (Object.keys(seen.results).length) save();
+    return r;
+  }
+  const textIn = (x) => typeof x === 'string' ? x : x.map((b) => b.text).join('\n');
+  const full = textIn(raw);
+  if (tokens(full) < 400) { if (Object.keys(seen.results).length) save(); return r; }
+  const text = (r ? textIn(r.response) : full).replace(/\n\[toksobre : raccourci, original dans [^\]\n]*\]$/, '');
+  // Une page se compare à la page précédente, quel que soit l'appel ; le reste, à la même requête.
+  const key = input.tool_name + (cleanPage(full) ? '' : JSON.stringify(input.tool_input || {}));
+  const old = seen.results[key];
+  const recent = old && seen.calls - old.call <= MAX_CALLS && Date.now() - old.t < MAX_MINUTES * 6e4;
+  // Redemandé alors que rien n'a bougé depuis la dernière réponse abrégée : l'agent a besoin de le revoir en entier.
+  const diff = recent && old.last !== text && changes(old.text, text);
+  const answer = diff && [diff.length
+    ? "[toksobre : même résultat que l'appel complet précédent de cet outil, sauf ces lignes. @ : ligne inchangée juste avant ; - : retirée ; + : ajoutée. Le reste, références comprises, est toujours valable.]"
+    : "[toksobre : résultat identique à l'appel précédent de cet outil.]", ...diff,
+  `[résultat complet dans ${saveOriginal(full)}]`].join('\n');
+  if (answer && tokens(answer) < tokens(text) / 2 && worthIt(text, answer)) {
+    old.last = text;
+    save();
+    return { response: typeof raw === 'string' ? answer : [{ type: 'text', text: answer }], before: r ? r.before : tokens(full), after: tokens(answer) };
+  }
+  seen.results[key] = { call: seen.calls, t: Date.now(), text };
+  save();
+  return r;
 }
 
 // ---------- Coach ----------
@@ -1014,6 +1182,7 @@ function hook(input, agent) {
   const specific = (o) => ({ hookSpecificOutput: { hookEventName: event, ...o } });
 
   if (event === 'SessionStart') {
+    forgetSeen(input); // nouvelle session, reprise ou contexte compacté : tout est redonné en entier
     const read = `Pour lire un docx, xlsx, pptx${agent === 'codex' ? ', odt ou pdf' : ' ou odt'} : node "${SCRIPT_PATH}" lire <fichier>`;
     return specific({ additionalContext: [options().court && SHORT_ANSWERS, read].filter(Boolean).join('\n') });
   }
@@ -1039,7 +1208,8 @@ function hook(input, agent) {
   }
   if (event !== 'PostToolUse') return null;
   if (input.permission_mode === 'auto' && /\[toksobre-echec\]"$/.test((input.tool_input || {}).command || '')) fs.rmSync(AUTO(), { force: true });
-  const r = shorten(input.tool_name, input.tool_input, input.tool_response, saveOriginal, options().max, options().max || readsTables(input.model));
+  let r = shorten(input.tool_name, input.tool_input, input.tool_response, saveOriginal, options().max, options().max || readsTables(input.model));
+  if (agent === 'claude' && input.session_id) r = repeated(input, r);
   if (!r) return null;
   if (r.after < r.before) {
     fs.mkdirSync(DIR, { recursive: true, mode: 0o700 });
@@ -1344,4 +1514,4 @@ if (require.main === module) {
   else console.log(HELP);
 }
 
-module.exports = { cleanText, cleanJson, compact, phrases, tables, references, cleanPage, readsTables, cleanJava, cleanComments, skeleton, cleanFile, officeText, cleanCommand, cleanMarkup, groupLog, groupPaths, markFailure, shorten, coach, hook, events, withHooks, withoutHooks };
+module.exports = { cleanText, cleanJson, compact, phrases, tables, references, cleanPage, readsTables, cleanJava, cleanComments, skeleton, cleanFile, officeText, cleanCommand, cleanMarkup, changes, groupLog, groupPaths, markFailure, shorten, coach, hook, events, withHooks, withoutHooks };

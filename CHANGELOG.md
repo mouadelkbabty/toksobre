@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.0
+
+- Appels MCP répétés et pages revues après un clic : seulement les lignes changées (Claude Code).
+- Tableaux : une valeur répétée est écrite une seule fois. L'écriture choisie est la plus courte en tokens estimés, plus en caractères.
+- Chrome DevTools : −43 % au lieu de −19 % sur la page de test.
+- `--max` : dans les grosses listes MCP, début des longs textes et champs techniques retirés.
+- `git log` lu par MCP : empreintes courtes.
+- Comparaison avec terse-mcp, compressmcp, mcpslim et mcp-rtk.
+- Un tag et une release par version, à la place des branches `version/…`.
+
 ## 0.6.0
 
 - MCP en JSON : tableaux, phrases et débuts d'adresses répétés, objets déjà écrits. Toujours sans perte.
@@ -17,7 +27,7 @@
 - Mode normal plus sûr : commentaires, JSON et txt restent exacts. Leur réduction passe dans `--max`.
 - Les longs paragraphes ne sont plus coupés.
 
-## 0.4.0 (sans branche dédiée)
+## 0.4.0 (sans tag)
 
 - `audit` et `stats` par projet, avec le détail par session.
 - Compteurs réels de Claude Code.

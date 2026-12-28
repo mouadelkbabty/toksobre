@@ -1,6 +1,6 @@
 {
   "name": "toksobre",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Réduit les tokens inutiles dans Claude Code et Codex : MCP, commandes, code, JSON, logs, PDF et docx. 100 % local.",
   "bin": {
     "toksobre": "toksobre.js"

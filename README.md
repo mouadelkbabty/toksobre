@@ -69,6 +69,7 @@ En mode normal, toksobre ne touche pas au texte exact du code que l'agent peut m
 |---|---|
 | Résultats MCP en JSON | sans perte, voir [Les MCP en détail](#les-mcp-en-détail) |
 | Pages web vues par un navigateur MCP (Playwright, Chrome DevTools) | arbre allégé ; actions, textes et adresses gardés |
+| Même appel MCP répété, ou page revue après un clic | seulement ce qui a changé (Claude Code) |
 | Résultats MCP de plus de 50 000 caractères | donnés directement, au lieu d'un fichier à relire par morceaux |
 | Logs (Java, syslog, Apache, nginx, JSON) | une ligne par type de message avec le nombre, trois exemples pour chaque type d'alerte |
 | Stack traces (Java, Kotlin, .NET, Node, Python) | ton code et les causes restent ; piles répétées retirées |
@@ -81,7 +82,7 @@ En mode normal, toksobre ne touche pas au texte exact du code que l'agent peut m
 | PDF | texte à la place des images de pages |
 | docx, xlsx, pptx, odt | texte, avec la commande `lire` |
 
-`--max` ajoute : longs commentaires réduits à la première phrase, corps des longues fonctions masqué, fichiers JSON et txt réduits, tableaux JSON sans noms de champs quand c'est plus court.
+`--max` ajoute : longs commentaires réduits à la première phrase, corps des longues fonctions masqué, fichiers JSON et txt réduits, tableaux JSON sans noms de champs quand c'est plus court. Pour les MCP, dans les grosses listes : début des longs textes, et champs techniques (`node_id`, avatars…) retirés mais nommés.
 
 Les numéros de ligne du code restent justes. Une lecture ciblée (`offset`, `limit` ou `pages`) n'est jamais modifiée. Un fichier lu par un serveur MCP non plus.
 
@@ -93,11 +94,13 @@ Les numéros de ligne du code restent justes. Une lecture ciblée (`offset`, `li
 - une adresse qui contient un autre champ devient `https://…/issues/{number}` ;
 - les phrases de modèle répétées dans les issues, PR ou tickets, et les débuts d'adresses répétés, sont écrits une fois puis remplacés par un code court ;
 - un objet déjà écrit est remplacé par son chemin ;
-- les listes deviennent un tableau, avec les noms de champs dans l'en-tête.
+- les listes deviennent un tableau, avec les noms de champs dans l'en-tête et les valeurs répétées écrites une seule fois.
 
 **Adapté au modèle.** Le tableau n'est utilisé qu'avec Opus, Sonnet, Fable et Mythos. Avec Haiku, Codex ou un modèle inconnu, les noms de champs restent dans chaque élément : un [test publié par terse-mcp](https://pypi.org/project/terse-mcp/) montre que les petits modèles lisent moins bien les tableaux.
 
 **Pages web.** Les conteneurs sans nom, les noms répétés et les références des simples textes sont retirés. Chaque élément cliquable garde sa référence.
+
+**Appels répétés.** Quand l'agent revoit une page après un clic, ou refait la même requête, il ne reçoit que les lignes changées. Le résultat complet est redonné si le précédent date de plus de 6 appels ou de 10 minutes, si le contexte a été compacté, pour un sous-agent, ou si l'agent redemande un résultat qui n'a pas bougé. Sur une vraie session Playwright de huit étapes : −73 %. C'est une petite page de test ; le gain dépend de ce qui change entre deux vues.
 
 **Très gros résultats.** Si le résultat ne tient toujours pas, l'agent reçoit tous les éléments avec le début des longs textes, et la commande pour lire une valeur en entier :
 
@@ -105,7 +108,7 @@ Les numéros de ligne du code restent justes. Une lecture ciblée (`offset`, `li
 node toksobre.js voir FICHIER 12.body
 ```
 
-**Vérifié :** 41 274 reconstructions exactes du JSON d'origine, par un décodeur séparé, sur des données réelles et aléatoires. Sur six pages Playwright, 1 316 éléments cliquables sur 1 316 gardés, avec tous les textes et toutes les adresses. Seule exception au « sans perte » : une donnée encodée de plus de 400 caractères (une image en base64, par exemple) est remplacée par sa taille.
+**Vérifié :** 41 274 reconstructions exactes du JSON d'origine, par un décodeur séparé, sur des données réelles et aléatoires. Sur six pages Playwright, 1 316 éléments cliquables sur 1 316 gardés, avec tous les textes et toutes les adresses. Exceptions au « sans perte » : une donnée encodée de plus de 400 caractères (une image en base64, par exemple) et, dans Chrome DevTools, une description codée pour une machine sont remplacées par leur début ou leur taille. L'original reste lisible.
 
 ## Comparaison
 
@@ -128,26 +131,31 @@ Entre parenthèses : part des informations utiles encore présentes (échec, typ
 
 ### Résultats MCP
 
-31 réponses, 451 000 tokens : captures réelles publiées par context-mode, vrais serveurs lancés sur place (Playwright, fichiers, git), et exemples publics de GitHub et Jira. Les 5 autres pages Playwright et les réponses Jira et Confluence n'ont été ajoutées qu'après la première version de ces règles. RTK ne traite pas les MCP.
-Entre parenthèses : part du contenu encore présente. Pour toksobre, tout est reconstructible.
+32 réponses, 513 000 tokens : captures réelles publiées par context-mode, vrais serveurs lancés sur place (Playwright, fichiers, git), et exemples publics de GitHub, Jira et Confluence.
+Versions : terse-mcp 0.52.2, compressmcp 0.4.0, mcpslim 0.1.0, mcp-rtk 1.6.0. RTK ne traite pas les MCP.
 
-| Contenu | toksobre | Headroom | Kompact |
-|---|---|---|---|
-| Playwright, Hacker News | −55 % | 0 % | 0 % |
-| Playwright, 5 autres pages | −35 à −47 % | 0 % | 0 à −1 %, et une page vidée |
-| Chrome DevTools, Wikipédia | −19 % | −4 % | −31 % (47) |
-| GitHub, 40 issues avec de longs textes | −11 % | −76 % (21) | −35 % (50) |
-| GitHub, 25 PR avec leurs checks | −19 % | −33 % (49) | −60 % (29) |
-| GitHub, 6 PR complètes | −90 % | −17 % (100) | −56 % (100) |
-| Lint en JSON | −47 % | −2 % (100) | −41 % (84) |
-| Jira, 3 réponses | −31 à −60 % | −22 à −30 % (100) | −53 à −100 % (0 à 71) |
-| Recherche npm | −49 % | −63 % (54) | −49 % (74) |
-| Fichier Java, `git log`, `git show` | 0 % | 0 % | −10 à −91 % (3 à 79) |
-| **Total** | **−37 %** | **−18 %** | **−39 %, contenu perdu** |
+**Outils qui gardent le contenu** (entre parenthèses : part encore présente ; pour toksobre, tout est reconstructible, aux exceptions citées plus haut) :
 
-Avec Haiku ou Codex, le total est de −27 %.
+| Contenu | toksobre | terse-mcp | compressmcp | Headroom |
+|---|---|---|---|---|
+| Playwright, 6 pages | −35 à −55 % | 0 % | 0 % | 0 % |
+| Chrome DevTools, Wikipédia | −43 % | 0 % | 0 % | −4 % (94) |
+| GitHub, 40 issues avec de longs textes | −11 % | −4 % | 0 % | −76 % (21) |
+| GitHub, issues React | −6 % | **−7 %** | 0 % | 0 % |
+| GitHub, 25 PR avec leurs checks | −30 % | −25 % | −5 % | −33 % (49) |
+| GitHub, 6 PR complètes | −90 % | −65 % | −21 % | −17 % |
+| Issues GitHub brutes (Next.js) | −49 % | −38 % | −17 % | −50 % (19) |
+| Lint en JSON | −64 % | −56 % | −1 % | −2 % |
+| Recherche npm | −50 % | −35 % | −29 % | −63 % (54) |
+| Jira, commentaires | −59 % | **−64 %** | −23 % | −22 % |
+| Jira, recherche | −37 % | **−38 %** | −15 % | −29 % |
+| Confluence | −25 % | **−27 %** | −1 % | 0 % |
+| Documentation, fichier Java, `git log`, `git show` | 0 % | 0 % | 0 % | 0 % |
+| **Total des 32 réponses** | **−44 %** | **−24 %** | **−6 %** | **−22 %** |
 
-terse-mcp, compressmcp, mcpslim et mcp-rtk n'ont pas été testés ici : ne les considère pas comme battus.
+**Outils qui retirent du contenu :** mcpslim −82 %, mcp-rtk −58 %, Kompact −40 %. Sur les plus gros résultats, mcpslim ne garde que 3 à 16 % du contenu et mcp-rtk souvent moins de 15 %. toksobre avec `--max` : −60 %, avec les coupures signalées et la commande pour lire chaque valeur.
+
+Avec Haiku ou Codex, le total de toksobre est de −31 %. Le gain des appels répétés n'est pas compté dans ces tableaux.
 
 À savoir : RTK et Headroom permettent aussi de retrouver l'original. Headroom a tourné sans son modèle d'IA, impossible à télécharger pendant ce test. Il laisse volontairement les fichiers lus intacts pour ne pas gêner les modifications. Trois formats de logs sur dix ne sont pas reconnus par toksobre (0 %).
 
@@ -173,16 +181,17 @@ L'installation ajoute des hooks dans `~/.claude/settings.json` et `~/.codex/hook
 |---|---|
 | `main` | tout le monde : la dernière version stable |
 | `dev` | essayer les nouveautés avant tout le monde, avec plus de risques de bugs |
-| `version/0.5.0`, `version/0.3.0`… | rester sur une version précise |
+
+Chaque version a son tag et sa [release](https://github.com/mouadelkbabty/toksobre/releases).
 
 ```bash
 git switch dev             # essayer les nouveautés
 git switch main            # revenir à la version stable
-git switch version/0.5.0   # une version précise
+git checkout v0.6.0        # une version précise
 node toksobre.js install   # à relancer après chaque changement
 ```
 
-Une version passe de `dev` à `main` seulement si les tests passent et si les mesures ne sont pas moins bonnes. Les changements sont dans le [CHANGELOG](CHANGELOG.md).
+Une version passe de `dev` à `main` seulement si les tests passent et si les mesures ne sont pas moins bonnes. Le tag est posé sur `dev` avant la fusion. Les changements sont dans le [CHANGELOG](CHANGELOG.md).
 
 ## Contribuer
 

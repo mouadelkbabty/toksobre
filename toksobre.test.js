@@ -5,7 +5,9 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
-const { cleanText, cleanJson, compact, cleanPage, readsTables, cleanJava, cleanFile, cleanCommand, cleanMarkup, groupPaths, markFailure, shorten, coach, hook, withHooks, withoutHooks } = require('./toksobre.js');
+process.env.TOKSOBRE_HOME = process.env.TOKSOBRE_HOME || fs.mkdtempSync(path.join(os.tmpdir(), 'toksobre-test-'));
+const t = require('./toksobre.js');
+const { cleanText, cleanJson, compact, cleanPage, readsTables, cleanJava, cleanFile, cleanCommand, cleanMarkup, groupPaths, markFailure, shorten, coach, hook, withHooks, withoutHooks } = t;
 
 const times = (n, f) => Array.from({ length: n }, (_, i) => f(i));
 const beats = times(40, (i) => `2026-12-24 08:10:${10 + i} INFO Heartbeat from P${i}`);
@@ -93,9 +95,11 @@ test('barres de progression, couleurs, CRLF', () => {
 });
 
 // Décodeur indépendant : reconstruit le JSON à partir de la sortie réduite, sans utiliser toksobre.js.
+let CODES = {};
 function decode(text) {
   const lines = text.split('\n');
   const codes = {};
+  CODES = codes;
   while (/^\[Textes|^[~§¤¬]\d+ = /.test(lines[0])) { const m = lines.shift().match(/^([~§¤¬]\d+) = (.*)$/); if (m) codes[m[1]] = JSON.parse(m[2]); }
   const words = (v) => typeof v === 'string' ? v.split('\n').map((l) => codes[l] ?? l.replace(/^[~§¤¬]\d+(?=\/)/, (c) => codes[c] ?? c)).join('\n') : Array.isArray(v) ? v.map(words) : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, words(x)])) : v;
   if (!/^\[Tableau/.test(lines[0])) { const last = lines[lines.length - 1]; const raw = JSON.parse(lines[0]); return words(/^\[«/.test(last) ? unref(raw) : expand(raw)); }
@@ -123,7 +127,7 @@ function row(p, lay, at) {
     if (ch === undefined || ch === '|' || ch === ')') return;
     if (ch === '(' ) { v = []; while (p.s[p.i] === '(') { p.i++; v.push(row(p, lay, sub)); p.i++; } }
     else if (ch === '"' || ch === '[' || ch === '{') { let d = 0, q = false, j = p.i; do { const x = p.s[j]; if (q) { if (x === '\\') j++; else if (x === '"') q = false; } else if (x === '"') q = true; else if (x === '[' || x === '{') d++; else if (x === ']' || x === '}') d--; j++; } while (d || q); v = JSON.parse(p.s.slice(p.i, j)); p.i = j; }
-    else { let j = p.i; while (j < p.s.length && p.s[j] !== '|' && p.s[j] !== ')') j++; const r = p.s.slice(p.i, j); p.i = j; try { v = JSON.parse(r); } catch { v = r; } }
+    else { let j = p.i; while (j < p.s.length && p.s[j] !== '|' && p.s[j] !== ')') j++; const r = p.s.slice(p.i, j); p.i = j; try { v = JSON.parse(r); } catch { v = r in CODES ? CODES[r] : r; } }
     flat[c] = l.debuts?.[c] ? l.debuts[c] + v : v;
   });
   for (const [k, t] of Object.entries(l.deduits || {})) flat[k] = t.replace(/\{([\w.$@ -]+)\}/, (m, j) => flat[j]);
@@ -390,4 +394,68 @@ test('installation, hooks, stats et retrait dans un dossier temporaire', () => {
   assert.match(run(['stats']), /2 sorties/);
   run(['uninstall']);
   assert.equal(fs.readFileSync(path.join(home, 'c', 'settings.json'), 'utf8').trim(), '{}');
+});
+
+test('tableau : une valeur longue répétée est écrite une seule fois', () => {
+  const rows = Array.from({ length: 12 }, (_, i) => ({ id: i * 7, regle: i % 3 ? 'lint/suspicious/noExplicitAny' : 'lint/style/useConst', detail: `cas ${i * i}` }));
+  const out = t.cleanJson(JSON.stringify(rows), true);
+  assert.equal(out.split('noExplicitAny').length, 2);
+});
+
+test('Chrome DevTools : descriptions déjà données et données codées raccourcies, textes regroupés', () => {
+  const page = ['uid=1_0 RootWebArea "Wiki" url="https://exemple.fr/wiki/SQL"',
+    '  uid=1_1 link "Oslo" description="Oslo (ville)" url="https://exemple.fr/wiki/Oslo_(ville)"',
+    '  uid=1_2 link "Voir" description="Autre chose" url="https://exemple.fr/wiki/X"',
+    '  uid=1_3 link "[1]" url="https://exemple.fr/wiki/SQL#note-1"',
+    `  uid=1_4 generic description="ctx=${'a%3A'.repeat(60)}"`,
+    '  uid=1_5 "Un"', '  uid=1_6 "deux"',
+    ...Array.from({ length: 25 }, (_, i) => `  uid=1_${i + 7} button "Bouton ${i}"`)].join('\n');
+  const out = t.cleanPage(page);
+  assert.match(out, /1_1 link "Oslo" →"\/wiki\/Oslo_\(ville\)"/);
+  assert.match(out, /1_2 link "Voir" description="Autre chose"/);
+  assert.match(out, /1_3 link "\[1\]" →"#note-1"/);
+  assert.match(out, /"Un" "deux"/);
+  assert.match(out, /\[\+\d+ caractères\]/);
+  assert.match(out, /1_31 button "Bouton 24"/);
+});
+
+test('changes : les lignes changées donnent exactement le nouveau contenu', () => {
+  let seed = 5;
+  const rnd = (n) => (seed = (seed * 48271) % 2147483647) % n;
+  for (let k = 0; k < 500; k++) {
+    const a = Array.from({ length: rnd(20) + 1 }, () => `l${rnd(8)}`);
+    const b = [...a.flatMap((x) => [[], [x, `l${rnd(8)}`], [`n${rnd(4)}`]][rnd(8)] || [x]), 'fin'];
+    const lines = t.changes(a.join('\n'), b.join('\n'));
+    const got = [...a];
+    for (const l of lines.filter((x) => x[0] === '-')) got.splice(got.indexOf(l.slice(2)), 1);
+    got.push(...lines.filter((x) => x[0] === '+').map((x) => x.slice(2)));
+    assert.deepEqual(got.sort(), b.sort());
+  }
+});
+
+test('hook : appel MCP répété, seulement ce qui change, puis en entier après compactage', () => {
+  const page = (msg) => ['- generic [ref=e1]:', ...Array.from({ length: 60 }, (_, i) => `  - button "Ouvrir la porte ${i}" [ref=e${i + 2}] [cursor=pointer]`), `  - paragraph [ref=e90]: ${msg}`].join('\n');
+  const session = 'repete-' + process.pid;
+  const call = (msg, more = {}) => {
+    const o = t.hook({ hook_event_name: 'PostToolUse', session_id: session, tool_name: 'mcp__playwright__browser_snapshot', tool_input: {}, tool_response: [{ type: 'text', text: page(msg) }], ...more }, 'claude');
+    return o ? o.hookSpecificOutput.updatedToolOutput.map((b) => b.text).join('\n') : page(msg);
+  };
+  assert.match(call('prêt'), /Ouvrir la porte 59/);
+  const second = call('porte 3 ouverte');
+  assert.match(second, /\+ .*porte 3 ouverte/);
+  assert.doesNotMatch(second, /porte 41/);
+  assert.match(call('porte 3 ouverte', { agent_id: 'sous-agent' }), /porte 41/, 'un sous-agent n\'a pas vu la page');
+  t.hook({ hook_event_name: 'SessionStart', source: 'compact', session_id: session }, 'claude');
+  assert.match(call('porte 3 ouverte'), /porte 41/);
+  assert.match(call('porte 3 ouverte'), /identique/);
+  assert.match(call('porte 3 ouverte'), /porte 41/, 'redemandé encore : donné en entier');
+  for (let i = 0; i < 7; i++) t.hook({ hook_event_name: 'PostToolUse', session_id: session, tool_name: 'Bash', tool_input: { command: 'ls' }, tool_response: { stdout: 'a', stderr: '' } }, 'claude');
+  assert.match(call('porte 3 ouverte'), /porte 41/, 'trop ancien : donné en entier');
+});
+
+test('--max : débuts des longs textes et champs techniques retirés, listés', () => {
+  const rows = Array.from({ length: 20 }, (_, i) => ({ id: i, node_id: `N${i * 7919}`, titre: `Sujet ${i}`, body: `Texte ${i} `.repeat(150) }));
+  const run = (max) => t.shorten('mcp__github__list_issues', {}, [{ type: 'text', text: JSON.stringify(rows) }], () => '/tmp/o.txt', max, true).response.map((b) => b.text).join('\n');
+  assert.match(run(true), /\[\+\d+ caractères\][\s\S]*champs retirés : node_id ; .*voir "\/tmp\/o\.txt" CHEMIN, par exemple 0\.body/);
+  assert.equal(t.shorten('mcp__github__list_issues', {}, [{ type: 'text', text: JSON.stringify(rows) }], () => '/tmp/o.txt', false, true), null, 'sans --max, rien n\'est coupé');
 });
